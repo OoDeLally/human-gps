@@ -1,0 +1,14 @@
+{
+  "idle": {
+    "rpm": 1029,
+    "seconds": 5.71649
+  },
+  "coast-mid": {
+    "rpm": 2429,
+    "seconds": 2.66753
+  },
+  "pull-mid": {
+    "rpm": 2556,
+    "seconds": 3.80302
+  }
+}

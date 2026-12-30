@@ -1,0 +1,58 @@
+[
+  {
+    "name": "Nusle bridge, on top",
+    "lat": 50.06562,
+    "lon": 14.430493,
+    "heading": 359,
+    "alt": 237.4
+  },
+  {
+    "name": "Nusle bridge, below",
+    "lat": 50.06397,
+    "lon": 14.430558,
+    "heading": 104,
+    "alt": 215.4
+  },
+  {
+    "name": "Mrazovka tunnel, before exit",
+    "lat": 50.062137,
+    "lon": 14.405839,
+    "heading": 162,
+    "alt": 201.6
+  },
+  {
+    "name": "Bubenec tunnel, branches",
+    "lat": 50.113772,
+    "lon": 14.435014,
+    "heading": 82,
+    "alt": 182.4
+  },
+  {
+    "name": "Na Veseli underpass",
+    "lat": 50.054647,
+    "lon": 14.438932,
+    "heading": 229,
+    "alt": 255.4
+  },
+  {
+    "name": "Rasinovo, roof over the lane",
+    "lat": 50.069711,
+    "lon": 14.414658,
+    "heading": 353,
+    "alt": 192.1
+  },
+  {
+    "name": "Bridge",
+    "lat": 50.053835,
+    "lon": 14.407597,
+    "heading": 172,
+    "alt": 199.1
+  },
+  {
+    "name": "cannot use fork",
+    "lat": 50.037525,
+    "lon": 14.408006,
+    "heading": 165,
+    "alt": 199.5
+  }
+]
