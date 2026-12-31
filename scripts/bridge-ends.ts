@@ -11,6 +11,8 @@ const HILL = 0.12
 const AHEAD = 12
 /** The raised ground is flat this far past the edge of the road, so the slope starts behind the glow along it */
 const MARGIN = 5.6
+/** A street climbs at most this much more to meet a measured deck */
+const STEP_UP = 2.5
 /** From there it falls this fast, for at most so many metres */
 const BANK = 1
 const BANK_WIDTH = 8
@@ -28,9 +30,10 @@ type Level = (along: number) => number
  * The height data leaves bridges out, and smears the bank below them over the
  * end of the street. So the street seems to dip in front of the bridge. This
  * gives the level that the street really has there, taken from further out.
+ * `decks` has the measured height of some bridge ends, and the street climbs to that.
  * The result says how high the ground should be at a spot, or null to keep it.
  */
-export function bridgeEnds(g: Graph, t: Terrain): { spots: { x: number; z: number }[]; raise: (x: number, z: number) => number | null } {
+export function bridgeEnds(g: Graph, t: Terrain, decks: Map<number, number> = new Map()): { spots: { x: number; z: number }[]; raise: (x: number, z: number) => number | null } {
   const levels = new Map<Edge, Level[]>(), spots: { x: number; z: number }[] = []
   /** Bridge ends by node, with the direction onto the bridge */
   const onto = new Map<number, [number, number][]>()
@@ -56,7 +59,9 @@ export function bridgeEnds(g: Graph, t: Terrain): { spots: { x: number; z: numbe
     })
     if (!all.length) return null
     const ahead = all.reduce((a, b) => (b.cos > a.cos ? b : a))
-    const top = ahead.cos > STRAIGHT ? ahead.level[0]! : Math.max(...all.map((a) => a.level[0]!))
+    let top = ahead.cos > STRAIGHT ? ahead.level[0]! : Math.max(...all.map((a) => a.level[0]!))
+    const deck = done ? undefined : decks.get(n)
+    if (deck !== undefined && deck > top && deck < top + STEP_UP) top = deck
     for (const { e, level, reach, steps } of all) {
       // Side streets start at the level of the main one, and reach their own on the way.
       const off = top - level[0]!, over = Math.max(1, APPROACH - done)
@@ -91,7 +96,7 @@ export function bridgeEnds(g: Graph, t: Terrain): { spots: { x: number; z: numbe
   })
 
   const raise = (x: number, z: number): number | null => {
-    let best = Infinity, decks = Infinity, level: number | null = null
+    let best = Infinity, under = Infinity, level: number | null = null
     /** Streets with nothing to raise: how close, how high, and whether the spot is on their lanes */
     const others: { rank: number; h: number; on: boolean }[] = []
     for (const e of g.near(x, z, 25)) {
@@ -101,7 +106,7 @@ export function bridgeEnds(g: Graph, t: Terrain): { spots: { x: number; z: numbe
       const rank = past > 0 ? 100 + past : p.d, own = levels.get(e)
       if (e.bridge) {
         // Ground under another bridge stays down. Right at the end of our own it has to come up.
-        if (past < 0 && p.along > UNDER && p.along < e.len - UNDER) decks = Math.min(decks, rank)
+        if (past < 0 && p.along > UNDER && p.along < e.len - UNDER) under = Math.min(under, rank)
         continue
       }
       if (!own) {
@@ -126,7 +131,7 @@ export function bridgeEnds(g: Graph, t: Terrain): { spots: { x: number; z: numbe
     }
     // A street further down, for example one that goes below the bridge, must not be buried.
     if (level !== null && others.some((o) => o.h < level! - LOWER && (o.rank < best || (o.on && best > OWN)))) return null
-    return decks < best ? null : level
+    return under < best ? null : level
   }
   return { spots, raise }
 }

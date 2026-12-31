@@ -139,8 +139,35 @@ it('keeps a street above a tunnel road on its own ground', () => {
   for (let s = 46; s < 70; s += 2) expect(g.room(e, s, 1)).toBeLessThan(4.5)
 })
 
+it('keeps Wilsonova level on its deck, which the map does not know', () => {
+  // The bare ground dips to 186 m here. The road is at 191 m.
+  const path = [[150.9, -2011.5], [158.5, -1979.2], [164.5, -1953.4]] as const
+  for (const [x, z] of path) {
+    const e = g.near(x, z, 10).filter((o) => o.name === 'Wilsonova').sort((a, b) => g.project(a, x, z).d - g.project(b, x, z).d)[0]!
+    expect(e.raised, `${x}, ${z}`).toBe(true)
+    const h = g.heightOn(e, g.project(e, x, z).along, x, z)
+    expect(h).toBeGreaterThan(190.8)
+    expect(h).toBeLessThan(192.2)
+  }
+})
+
+it('leaves streets below trees on the ground', () => {
+  for (const name of ['Horoměřická', 'Na Krocínce', 'Na Hubálce']) {
+    const roads = g.edges.filter((e) => e.name === name)
+    expect(roads.length).toBeGreaterThan(0)
+    expect(roads.some((e) => e.raised), name).toBe(false)
+  }
+})
+
+it('has no steep step on a raised road', () => {
+  for (const e of g.edges.filter((o) => o.raised)) for (let s = 4; s < e.len; s += 4) {
+    const [a, b] = [s - 4, s].map((v) => { const p = g.pointAt(e, v); return g.heightOn(e, v, p.x, p.z) }) as [number, number]
+    expect(Math.abs(a - b) / 4, `${e.name} ${e.id} at ${s}`).toBeLessThan(0.25)
+  }
+})
+
 it('draws no edge across the start of a bridge', () => {
-  const e = g.near(162.3, -2114.9, 10).find((o) => o.name === 'Wilsonova' && !o.bridge && g.project(o, 162.3, -2114.9).d < 5)!
+  const e = g.near(162.3, -2114.9, 10).find((o) => o.name === 'Wilsonova' && (!o.bridge || o.raised) && g.project(o, 162.3, -2114.9).d < 5)!
   const bridges = g.edges.filter((o) => o.bridge && o.name === 'Hlávkův most')
   const border = new Border(g)
   border.update(e, 162.3, -2114.9)
@@ -161,4 +188,14 @@ it('follows the kerbs on Wilsonova, over the tram tracks and onto the ramp', () 
     expect(gap(x, z), `${x}, ${z}`).toBeLessThan(1.3)
   // The striped area between the street and the ramp is open.
   for (const [x, z] of [[161, -1938], [157, -1940], [153, -1944]] as const) expect(gap(x, z), `${x}, ${z}`).toBeGreaterThan(2)
+})
+
+it('has no step between Wilsonova and the ramp that leaves it', () => {
+  // Spots on the striped area, which belongs to both decks
+  for (const [x, z] of [[156, -1992], [155, -1989], [154, -1986.5]] as const) {
+    const heights = g.near(x, z, 15).filter((e) => e.bridge).map((e) => ({ e, p: g.project(e, x, z) }))
+      .filter(({ e, p }) => p.along > 0.1 && p.along < e.len - 0.1 && p.d < g.kerb(e, p, x, z)).map(({ e, p }) => g.heightOn(e, p.along, x, z))
+    expect(heights.length, `${x}, ${z}`).toBeGreaterThan(1)
+    expect(Math.max(...heights) - Math.min(...heights), `${x}, ${z}`).toBeLessThan(0.1)
+  }
 })

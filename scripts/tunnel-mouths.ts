@@ -53,9 +53,9 @@ export function cellsAround(mouths: Mouth[], m: HeightMeta): [number, number][] 
 /**
  * Adds sharp cells around the tunnel mouths, and where streets are raised to meet a bridge. `sharp` gives the detailed height
  * for a corner of the fine grid (column and row, `SPLIT` per normal cell), or
- * null where the source has a hole.
+ * null where the source has a hole. `decks` has measured heights of bridge ends by node.
  */
-export function sharpenMouths(g: Graph, grid: Int16Array, mouths: Mouth[], sharp: (gi: number, gj: number) => number | null): Terrain {
+export function sharpenMouths(g: Graph, grid: Int16Array, mouths: Mouth[], sharp: (gi: number, gj: number) => number | null, decks?: Map<number, number>): Terrain {
   const { terrain: coarse } = g, meta = coarse.meta
   const cells = cellsAround(mouths, meta), columns = meta.w * SPLIT
   const heights = new Map<number, number>()
@@ -87,7 +87,7 @@ export function sharpenMouths(g: Graph, grid: Int16Array, mouths: Mouth[], sharp
   }
 
   // Bridges first, so a tunnel next to one is cut into the raised ground.
-  const { spots, raise } = bridgeEnds(g, pack()), sharpened = new Set(cells.map(([i, j]) => j * meta.w + i))
+  const { spots, raise } = bridgeEnds(g, pack(), decks), sharpened = new Set(cells.map(([i, j]) => j * meta.w + i))
   const raised = new Map<number, number>()
   const extra = cellsNear(spots, meta), checked = new Set<number>()
   for (const [i, j] of extra) for (const k of corners(i, j)) {

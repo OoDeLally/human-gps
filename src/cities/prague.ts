@@ -14,7 +14,8 @@ export const prague: CityConfig = {
   },
   elevation: {
     exportUrl: 'https://ags.cuzk.gov.cz/arcgis2/rest/services/dmr5g/ImageServer/exportImage',
-    credit: 'CUZK DMR 5G',
+    surfaceUrl: 'https://ags.cuzk.gov.cz/arcgis2/rest/services/dmp1g/ImageServer/exportImage',
+    credit: 'CUZK DMR 5G, DMP 1G',
   },
   exaggeration: 1.5,
   footbridges: [

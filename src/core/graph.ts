@@ -12,6 +12,8 @@ export interface Edge {
   oneway: boolean
   tunnel: boolean
   bridge: boolean
+  /** A street on a deck that is no bridge on the map. `bridge` is set too. */
+  raised: boolean
   /** Half width from the lanes alone */
   half: number
   /** Half width to the left and to the right, up to the real kerbs */
@@ -75,6 +77,10 @@ const LANE_TAPER = 15
 const FORK_TAPER = 25
 /** Measured widths change to those of a bridge or tunnel over this distance */
 const KERB_TAPER = 20
+/** Behind a fork, the two decks stop leaning towards each other once this much space is between them */
+const APART = 4
+/** Only a deck beside this one counts, not one ahead of it. The sine of the smallest angle to it. */
+const BESIDE = 0.8
 /** How straight a road has to go on to be a branch and not a side street, as a cosine */
 const FORK_AHEAD = 0.75
 /** Distance from the centre line to the outside of the last lane. The rest is margin. */
@@ -103,6 +109,8 @@ export class Graph {
   private readonly wide: number[] = []
   /** Heights at equal steps along each bridge */
   private readonly decks: Map<Edge, Float64Array> | null = null
+  /** Bridges that split off from each bridge, or join it, close to one of its ends */
+  private readonly forks = new Map<Edge, Edge[]>()
   /** Nodes at the end of a tunnel or a bridge that is not measured, or right in front of a tunnel */
   private readonly fixed: Uint8Array
   /** Results of `joint`, four per edge */
@@ -110,7 +118,7 @@ export class Graph {
   /** Tunnel mouths by node, with the direction into the tunnel */
   private readonly mouths = new Map<number, { x: number; z: number; nx: number; nz: number }[]>()
 
-  constructor(data: Pick<CityData, 'names' | 'nodes' | 'nodeHeights' | 'edges' | 'sides'>, terrain: Terrain, kerbs?: Uint8Array) {
+  constructor(data: Pick<CityData, 'names' | 'nodes' | 'nodeHeights' | 'edges' | 'sides' | 'decks'>, terrain: Terrain, kerbs?: Uint8Array) {
     this.terrain = terrain
     const n = data.nodes.length / 2
     this.nodeX = Float64Array.from({ length: n }, (_, i) => data.nodes[i * 2]! / 10)
@@ -134,6 +142,7 @@ export class Graph {
         oneway: !!(flags & FLAG.oneway),
         tunnel: !!(flags & FLAG.tunnel),
         bridge: !!(flags & FLAG.bridge),
+        raised: !!(flags & FLAG.raised),
         half: half / 10,
         sides: [(data.sides?.[id * 2] ?? half) / 10, (data.sides?.[id * 2 + 1] ?? half) / 10],
         lanes: laneCount(half / 10),
@@ -164,11 +173,12 @@ export class Graph {
     // On normal streets not when it is much longer, because most of it has no other half.
     for (const e of this.edges) for (const id of e.twins) {
       const o = this.edges[id]!
-      if (!o.twins.includes(e.id) && (e.bridge || e.tunnel || o.len < e.len * 2)) o.twins.push(e.id)
+      if (!o.twins.includes(e.id) && ((e.bridge && !e.raised) || e.tunnel || o.len < e.len * 2)) o.twins.push(e.id)
     }
-    const { decks, nodes } = levelDecks(this)
+    const { decks, nodes } = levelDecks(this, data.decks)
     for (const [n, h] of nodes) this.nodeH[n] = h
     this.decks = decks
+    for (const e of this.edges) if (e.bridge) this.forks.set(e, this.forksOf(e))
   }
 
   pointAt(e: Edge, along: number): { x: number; z: number; tx: number; tz: number } {
@@ -210,16 +220,39 @@ export class Graph {
 
   /**
    * The ground at the end of a bridge can be higher on one side. There the two
-   * directions lean towards each other, so they meet in the middle.
+   * directions lean towards each other, so they meet in the middle. At a fork
+   * the surface goes evenly from the height of one road to that of the other.
    */
   private lean(e: Edge, along: number, x: number, z: number): number {
-    if (!e.twins.length) return 0
+    const forks = this.forks.get(e)
+    if (!e.twins.length && !forks?.length) return 0
     const p = this.pointAt(e, along), right = (x - p.x) * -p.tz + (z - p.z) * p.tx
     if (Math.abs(right) < 0.01) return 0
     const m = this.middle(e, along)
-    if (!m || m.offset * right <= 0) return 0
+    if (!m || m.offset * right <= 0) return forks ? this.leanToFork(e, along, p, right, forks) : 0
     const off = this.heightOn(m.other, m.at.along, m.at.x, m.at.z) - this.heightOn(e, along, p.x, p.z)
     return Math.abs(off) > SAME_LEVEL ? 0 : (off / 2) * Math.min(1, right / m.offset)
+  }
+
+  private leanToFork(e: Edge, along: number, p: { x: number; z: number; tx: number; tz: number }, right: number, forks: Edge[]): number {
+    const side = Math.sign(right)
+    let best: { o: Edge; q: Projected; far: number } | null = null
+    for (const o of forks) {
+      const q = this.project(o, p.x, p.z), far = ((q.x - p.x) * -p.tz + (q.z - p.z) * p.tx) * side
+      if (q.along > 0.01 && q.along < o.len - 0.01 && far > 0.1 && far > q.d * BESIDE && (!best || far < best.far)) best = { o, q, far }
+    }
+    if (!best) return 0
+    const { o, q, far } = best, gap = far - this.brink(e, along, side) - this.brink(o, q.along, q.side)
+    if (gap > APART) return 0
+    const off = this.heightOn(o, q.along, q.x, q.z) - this.heightOn(e, along, p.x, p.z)
+    return off * Math.min(1, Math.abs(right) / far) * ease(1 - gap / APART) * ease((SAME_LEVEL - Math.abs(off)) / (SAME_LEVEL / 2))
+  }
+
+  private forksOf(e: Edge): Edge[] {
+    // Pieces can be short, so the other branch is up to three pieces away.
+    const found = new Set([e])
+    for (let i = 0; i < 3; i++) for (const o of [...found]) for (const n of [o.a, o.b]) for (const id of this.byNode[n]!) found.add(this.edges[id]!)
+    return [...found].filter((o) => o !== e && o.bridge && !e.twins.includes(o.id))
   }
 
   /**
@@ -444,7 +477,7 @@ export class Graph {
 
   private canPair(e: Edge, o: Edge): boolean {
     if (e.tunnel || o.tunnel) return e.tunnel && o.tunnel
-    if (e.bridge && o.bridge) return true
+    if (e.bridge && o.bridge && !e.raised && !o.raised) return true
     // The two halves of a bridge rarely start at the same spot, so one can lie beside normal road.
     return e.cls !== 0 && o.cls !== 0
   }

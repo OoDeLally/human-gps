@@ -15,7 +15,9 @@ const MERGE_INSIDE = 4
 /** Thickness of a bridge deck in metres */
 const SLAB = 1.2
 /** A bridge up to this high above dry ground stands on a wall, in metres. The photo on the ground shows the bridge again, and the wall hides that. */
-const LOW = 5
+const LOW = 6.5
+/** Corners of two bridge pieces that meet are joined when they are closer than this */
+const BEND = 2
 /** The wall has the colours that the photo shows this far outside of the lanes, where the parapet is */
 const PARAPET = 0.4
 /** An edge is open where another road reaches this far past it. Less is only a difference between two measurements. */
@@ -66,6 +68,9 @@ export interface Deck {
   deck: THREE.BufferGeometry
   photos: Map<THREE.Texture, THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>>
 }
+
+/** Where a deck ends beside its line: the distance and direction from the line */
+interface Corner { far: number; out: [number, number] }
 
 interface Structure extends Deck {
   solid: THREE.Mesh<THREE.BufferGeometry, THREE.MeshLambertMaterial>
@@ -218,21 +223,27 @@ export class Structures {
     for (let i = 0; i <= steps; i++) {
       const s = (i / steps) * e.len
       const p = this.g.pointAt(e, s)
-      const heightAt = (o: number) => this.g.heightOn(e, s, p.x - p.tz * o, p.z + p.tx * o) * this.lift + 0.08
+      // At a bend the next piece starts at the same two corners, so no gap opens between them.
+      const ends = i === 0 ? this.corners(e, e.a) : i === steps ? this.corners(e, e.b) : null
+      const spot = (o: number) => {
+        const [ox, oz] = ends?.[o < 0 ? 0 : 1].out ?? (o < 0 ? [p.tz, -p.tx] : [-p.tz, p.tx])
+        return [p.x + ox! * Math.abs(o), p.z + oz! * Math.abs(o)] as const
+      }
+      const heightAt = (o: number) => this.g.heightOn(e, s, ...spot(o)) * this.lift + 0.08
       const y = heightAt(0)
       // The deck ends exactly where the car is stopped.
-      const l = -Math.min(widest[0], this.g.brink(e, s, -1)), r = Math.min(widest[1], this.g.brink(e, s, 1))
+      const l = -(ends?.[0].far ?? Math.min(widest[0], this.g.brink(e, s, -1))), r = ends?.[1].far ?? Math.min(widest[1], this.g.brink(e, s, 1))
       // Rails sink away at junctions to keep them open.
       const up = 0.7 * Math.min(1, joined(e.a) ? s / 18 : 1, joined(e.b) ? (e.len - s) / 18 : 1)
       // No rail where another road opens up, for example at a fork.
       const railAt = (o: number) => {
-        if (this.opensAt(e, p.x - p.tz * o, p.z + p.tx * o, y / this.lift)) return [0, 0] as const
+        if (this.opensAt(e, ...spot(o), y / this.lift)) return [0, 0] as const
         return [Math.sign(o) * 0.3, up] as const
       }
       const alpha = this.merge(e, s)
       const floor = e.tunnel ? this.colors.at(e, s) : TUBE
       const [lOut, lUp] = railAt(l), [rOut, rUp] = railAt(r), yl = heightAt(l) - y, yr = heightAt(r) - y
-      const at = (shape: Shape, o: number, h: number, c: Rgb) => shape.point(p.x - p.tz * o, y + h, p.z + p.tx * o, c, alpha)
+      const at = (shape: Shape, o: number, h: number, c: Rgb) => { const [x, z] = spot(o); return shape.point(x, y + h, z, c, alpha) }
       const now = [
         at(surface, l, yl, floor), at(surface, r, yr, floor),
         at(solid, l + lOut, yl + lUp, RAIL), at(solid, l, yl, RAIL), at(solid, r, yr, RAIL), at(solid, r + rOut, yr + rUp, RAIL),
@@ -243,7 +254,7 @@ export class Structures {
         // The two directions only lean from their centre lines on.
         now.push(at(surface, 0, 0, floor))
         const foot = (o: number, yo: number) => {
-          const w = o + Math.sign(o) * PARAPET, down = this.wallTo(e, p.x - p.tz * w, p.z + p.tx * w, (y + yo) / this.lift)
+          const w = o + Math.sign(o) * PARAPET, down = this.wallTo(e, ...spot(w), (y + yo) / this.lift)
           now.push(at(surface, w, yo, floor), at(surface, w, down === null ? yo : down * this.lift - y - 0.3, floor), down === null ? 0 : 1)
         }
         foot(l, yl)
@@ -308,6 +319,26 @@ export class Structures {
   /** Whether you can drive on from this spot onto another road. Same rules as the walls. */
   opensAt(e: Edge, x: number, z: number, y: number): boolean {
     return this.roadsAt(e, x, z, y).length > 0
+  }
+
+  /** Left and right corner of a bridge at a node where only one other piece goes on: halfway between the corners of both */
+  private corners(e: Edge, n: number): [Corner, Corner] | null {
+    const ids = this.g.byNode[n]!, o = this.g.edges[ids.find((id) => id !== e.id) ?? e.id]!
+    if (ids.length !== 2 || o === e || !e.bridge || !o.bridge) return null
+    // Left and right swap when the other piece runs the other way.
+    const turn = (e.b === n) === (o.a === n) ? 1 : -1
+    const corner = (v: Edge, side: number) => {
+      const s = v.a === n ? 0 : v.len, p = this.g.pointAt(v, s), out = side * Math.min(this.widest(v, side), this.g.brink(v, s, side))
+      return [-p.tz * out, p.tx * out] as const
+    }
+    const both = [-1, 1].map((side) => {
+      const a = corner(e, side), other = corner(o, side * turn)
+      // Far apart, one of them is much wider, for example at a fork.
+      const b = Math.hypot(a[0] - other[0], a[1] - other[1]) < BEND ? other : a
+      const cx = (a[0] + b[0]) / 2, cz = (a[1] + b[1]) / 2, far = Math.hypot(cx, cz)
+      return { far, out: [cx / far, cz / far] as [number, number] }
+    })
+    return both.every((c) => c.far > 1) ? both as [Corner, Corner] : null
   }
 
   /** Width of a bridge where it has an edge of its own. At a fork the kerb is the one of the other road, and the deck must not cover that. */

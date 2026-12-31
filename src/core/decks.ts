@@ -19,25 +19,33 @@ interface Tie { ids: number[]; shares: number[]; fixed: number; k: number }
  * Heights along every bridge. Each piece alone would run straight between its
  * ends. The two directions of one street are different lines on the map, with
  * different ends, so they would lie at different heights side by side. Here
- * they become one deck. Ends on normal ground keep their height.
+ * they become one deck. Ends on normal ground keep their height. `measured` has
+ * real heights in dm for some bridges, and those stay as they are.
  */
-export function levelDecks(g: Graph): { decks: Map<Edge, Float64Array>; nodes: Map<number, number> } {
+export function levelDecks(g: Graph, measured: Record<string, number[]> = {}): { decks: Map<Edge, Float64Array>; nodes: Map<number, number> } {
   const bridges = g.edges.filter((e) => e.bridge)
   const heights: number[] = [], loose: boolean[] = [], ofNode = new Map<number, number>(), spots = new Map<Edge, number[]>()
   const add = (h: number, free: boolean) => { heights.push(h); loose.push(free); return heights.length - 1 }
   const node = (n: number) => {
-    if (!ofNode.has(n)) ofNode.set(n, add(g.nodeH[n]!, g.byNode[n]!.every((id) => g.edges[id]!.bridge)))
+    if (!ofNode.has(n)) ofNode.set(n, add(g.nodeH[n]!, g.byNode[n]!.every((id) => g.edges[id]!.bridge && !measured[id])))
     return ofNode.get(n)!
   }
   for (const e of bridges) {
     const n = Math.max(1, Math.ceil(e.len / STEP)), a = g.nodeH[e.a]!, b = g.nodeH[e.b]!
-    spots.set(e, Array.from({ length: n + 1 }, (_, i) => (i === 0 ? node(e.a) : i === n ? node(e.b) : add(a + (b - a) * (i / n), true))))
+    const real = measured[e.id]
+    const height = (t: number) => {
+      if (!real) return a + (b - a) * t
+      const at = t * (real.length - 1), i = Math.min(real.length - 2, Math.floor(at))
+      return (real[i]! + (real[i + 1]! - real[i]!) * (at - i)) / 10
+    }
+    spots.set(e, Array.from({ length: n + 1 }, (_, i) => (i === 0 ? node(e.a) : i === n ? node(e.b) : add(height(i / n), !real))))
   }
 
   const floors = heights.map(() => -Infinity)
   for (const e of bridges) spots.get(e)!.forEach((v, i, own) => {
     const s = (i / (own.length - 1)) * e.len, p = g.pointAt(e, s)
     const top = Math.max(...[-0.7, 0, 0.7].map((k) => { const o = k * g.room(e, s, k < 0 ? -1 : 1); return g.terrain.at(p.x - p.tz * o, p.z + p.tx * o) }))
+    if (measured[e.id] && i && i < own.length - 1 && top > heights[v]! && top - heights[v]! < BURIED) heights[v] = top
     if (loose[v] && top - heights[v]! < BURIED) floors[v] = Math.max(floors[v]!, top)
   })
 

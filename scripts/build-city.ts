@@ -16,6 +16,7 @@ import { beside, curveThrough, FOOT_HALF } from '../src/core/footbridges.ts'
 import { Graph, halfWidth } from '../src/core/graph.ts'
 import { measureKerbs, stopAtCliffs, type Shape } from './measure-kerbs.ts'
 import { districtOf, parseBarriers, parseSurfaces, parseTrams, surveyFiles, type Surface } from './survey.ts'
+import { dropCliffs, hasStep, heightAt, isSmooth, raisedParts, raisedRoads, type Raised } from './raised-roads.ts'
 import { openTracks, type Track } from './tram-tracks.ts'
 import { parkingOf, roadSides, type Parking } from './road-sides.ts'
 import { SPLIT, Terrain, type HeightMeta } from '../src/core/terrain.ts'
@@ -82,12 +83,12 @@ async function overpass(query: string): Promise<Buffer> {
   return data
 }
 /** Elevation as a TIFF. The extent is in Web Mercator: west, south, east, north. */
-async function dem(ext: readonly number[], width: number, height: number): Promise<Buffer> {
+async function dem(ext: readonly number[], width: number, height: number, url = city!.elevation.exportUrl): Promise<Buffer> {
   const q = new URLSearchParams({
     bbox: ext.join(','), bboxSR: '3857', imageSR: '3857', size: `${width},${height}`,
     format: 'tiff', pixelType: 'F32', interpolation: 'RSP_BilinearInterpolation', compression: 'None', f: 'json',
   })
-  const meta = JSON.parse((await get(`${city!.elevation.exportUrl}?${q}`)).toString()) as { href?: string }
+  const meta = JSON.parse((await get(`${url}?${q}`)).toString()) as { href?: string }
   if (!meta.href) throw new Error(`Elevation export failed: ${JSON.stringify(meta).slice(0, 200)}`)
   return get(meta.href)
 }
@@ -237,7 +238,7 @@ function largestLoop(edges: RawEdge[]): Set<number> {
   return best
 }
 const core = largestLoop(rawEdges)
-const kept = rawEdges.filter((e) => core.has(e.a) && core.has(e.b))
+const connected = rawEdges.filter((e) => core.has(e.a) && core.has(e.b))
 
 // Big roads lost inside the city mean the margin is too small.
 const lost = new Map<string, number>()
@@ -250,6 +251,65 @@ const lost = new Map<string, number>()
     const len = line.slice(1).reduce((s, p, i) => s + Math.hypot(p[0] - line[i]![0], p[1] - line[i]![1]), 0)
     lost.set(e.name ?? 'unnamed', (lost.get(e.name ?? 'unnamed') ?? 0) + len)
   }
+}
+
+// ---------- raised roads ----------
+// Height of the real surface, bridges included. Streets on a deck that the map
+// does not know become raised roads, and every bridge gets its real heights.
+const kept: RawEdge[] = []
+/** Where a piece of road lies on the one it was cut from */
+const cutFrom = new Map<RawEdge, { raised: Raised; len: number; from: number; to: number }>()
+if (!city.elevation.surfaceUrl) kept.push(...connected)
+else {
+  const ids = [...new Set(connected.flatMap((e) => [e.a, e.b]))], at = new Map(ids.map((n, i) => [n, i]))
+  const xy = (n: number) => pos.get(n)!.map((v) => Math.round(v * 10))
+  const g = new Graph({ names: [], nodes: ids.flatMap(xy), nodeHeights: ids.map(() => 0),
+    edges: connected.map((e) => [at.get(e.a)!, at.get(e.b)!, -1, e.cls, e.flags, 29, 50, ...e.inner.flatMap(xy)]) }, coarse)
+  // Big roads, bridges, and whatever starts there
+  const big = g.edges.filter((e) => !e.tunnel && (e.cls <= 2 || e.bridge)), ends = new Set(big.flatMap((e) => [e.a, e.b]))
+  const PX = 512, RES = 3, SIZE = PX * RES
+  const merc = (x: number, z: number) => { const [lon, lat] = proj.toLonLat(x, z); return [mercX(lon), mercY(lat)] as const }
+  const keys = new Set(big.flatMap((e) => Array.from({ length: Math.ceil(e.len / 20) + 1 }, (_, i) => { const p = g.pointAt(e, i * 20), [x, y] = merc(p.x, p.z); return `${Math.floor(x / SIZE)}_${Math.floor(y / SIZE)}` })))
+  const tiles = new Map<string, Float32Array>(), left = [...keys]
+  await Promise.all([0, 1, 2, 3].map(async () => {
+    for (let key = left.pop(); key; key = left.pop()) {
+      const [i, j] = key.split('_').map(Number) as [number, number]
+      const image = await readTiff(await cached(`surface-${key}.tif`, () => dem([i * SIZE, j * SIZE, (i + 1) * SIZE, (j + 1) * SIZE], PX, PX, city.elevation.surfaceUrl)))
+      tiles.set(key, (await image.readRasters())[0] as Float32Array)
+    }
+  }))
+  const surface = (x: number, z: number) => {
+    const [mx, my] = merc(x, z), i = Math.floor(mx / SIZE), j = Math.floor(my / SIZE)
+    const v = tiles.get(`${i}_${j}`)?.[Math.floor(((j + 1) * SIZE - my) / RES) * PX + Math.floor((mx - i * SIZE) / RES)]
+    return valid(v) ? v : null
+  }
+  const found = raisedRoads(g, g.edges.filter((e) => !e.tunnel && (e.cls <= 2 || e.bridge || ends.has(e.a) || ends.has(e.b))), surface, (x, z) => coarse.at(x, z))
+  const partsOf = new Map<number, [number, number][]>()
+  for (const e of g.edges) {
+    // The build has its own way to get streets into a tunnel.
+    const raised = found.get(e), mouth = [e.a, e.b].some((n) => g.byNode[n]!.some((id) => g.edges[id]!.tunnel))
+    if (raised && !e.bridge && !mouth) partsOf.set(e.id, raisedParts(e.len, raised).filter(([a, b]) => !hasStep(e.len, raised, a, b) && isSmooth(g, e, surface, a, b)))
+  }
+  dropCliffs(g, found, partsOf, (x, z) => coarse.at(x, z))
+  let next = -1, total = 0
+  for (const e of g.edges) {
+    const raw = connected[e.id]!, raised = found.get(e)
+    const parts = partsOf.get(e.id) ?? []
+    if (raised && e.bridge && !hasStep(e.len, raised) && isSmooth(g, e, surface)) cutFrom.set(raw, { raised, len: e.len, from: 0, to: e.len })
+    if (!parts.length) { kept.push(raw); continue }
+    const cuts = [...new Set([0, ...parts.flat(), e.len])].sort((a, b) => a - b)
+    let a = raw.a
+    for (let i = 1; i < cuts.length; i++) {
+      const from = cuts[i - 1]!, to = cuts[i]!, up = parts.some(([s, t]) => s <= from && t >= to), p = g.pointAt(e, to)
+      const b = to === e.len ? raw.b : next--
+      if (b < 0) pos.set(b, [p.x, p.z])
+      const piece = { ...raw, a, b, inner: raw.inner.filter((_, k) => e.cum[k + 1]! > from + 0.1 && e.cum[k + 1]! < to - 0.1), flags: raw.flags | (up ? FLAG.bridge | FLAG.raised : 0) }
+      kept.push(piece)
+      if (up) { cutFrom.set(piece, { raised: raised!, len: e.len, from, to }); total += to - from }
+      a = b
+    }
+  }
+  console.log(`${(total / 1000).toFixed(1)} km of raised roads that are no bridge on the map`)
 }
 
 const index = new Map<number, number>()
@@ -338,11 +398,25 @@ const blocks = new Map<string, Float32Array>()
   // A few at a time, to be nice to the server
   await Promise.all([0, 1, 2, 3].map(async () => { for (let k = keys.pop(); k; k = keys.pop()) await load(k) }))
 }
+/** Measured heights along bridges, about every 4 m, and at their ends */
+const deckLines = new Map<number, number[]>(), deckEnds = new Map<number, number>()
+kept.forEach((raw, id) => {
+  const cut = cutFrom.get(raw)
+  if (!cut) return
+  const n = Math.max(1, Math.ceil((cut.to - cut.from) / 4))
+  const line = Array.from({ length: n + 1 }, (_, i) => heightAt(cut.len, cut.raised, cut.from + ((cut.to - cut.from) * i) / n))
+  if (line.some((h) => h === null)) return
+  const known = line as number[]
+  // The measurement is noisy by about 0.1 m.
+  deckLines.set(id, known.map((h, i) => (i && i < n ? (known[i - 1]! + 2 * h + known[i + 1]!) / 4 : h)))
+  deckEnds.set(edges[id]![0]!, known[0]!)
+  deckEnds.set(edges[id]![1]!, known[n]!)
+})
 const terrain = sharpenMouths(flat, grid, mouths, (gi, gj) => {
   const block = blocks.get(`${Math.floor(gi / BLOCK_PX)}-${Math.floor(gj / BLOCK_PX)}`)
   const v = block?.[(gj % BLOCK_PX) * BLOCK_PX + (gi % BLOCK_PX)]
   return valid(v) ? v : null
-})
+}, deckEnds)
 
 // ---------- road heights ----------
 // Nodes on the ground take the terrain height. Nodes in the middle of a bridge
@@ -358,6 +432,20 @@ const spans: [number, number, number][] = []
     else grounded[e.a] = grounded[e.b] = 1
   }
 }
+// Where a deck meets the ground, the ground counts. If that makes it too steep, the
+// measurement is wrong, and the bridge runs straight between its ends.
+const decks: Record<string, number[]> = {}
+deckEnds.clear()
+for (const [id, line] of deckLines) {
+  const ends = edges[id]!.slice(0, 2), n = line.length - 1, len = plain.edges[id]!.len, over = Math.min(16, len)
+  const off = ends.map((node, i) => (grounded[node] ? nodeHeights[node]! - line[i * n]! : 0))
+  const fitted = line.map((h, i) => h + off[0]! * Math.max(0, 1 - (len * i) / n / over) + off[1]! * Math.max(0, 1 - (len * (n - i)) / n / over))
+  if (fitted.some((h, i) => i && Math.abs(h - fitted[i - 1]!) > (len / n) * 0.2)) continue
+  decks[id] = fitted.map(dm)
+  ends.forEach((node, i) => { if (!grounded[node]) deckEnds.set(node, line[i * n]!) })
+}
+console.log(`${Object.keys(decks).length} bridges and raised roads with measured heights, ${deckLines.size - Object.keys(decks).length} too steep`)
+for (const [n, h] of deckEnds) if (!grounded[n]) { nodeHeights[n] = h; grounded[n] = 1 }
 for (let pass = 0; pass < 3000; pass++) {
   const sum = new Map<number, [number, number]>()
   for (const [a, b, k] of spans) for (const [n, m] of [[a, b], [b, a]] as const) {
@@ -374,7 +462,7 @@ for (let pass = 0; pass < 3000; pass++) {
 console.log(`${stopAtCliffs(new Graph({ names, nodes, nodeHeights: nodeHeights.map(dm), edges, sides }, terrain, kerbLines.data), kerbLines)} kerbs moved back from a drop`)
 
 // ---------- places ----------
-const graph = new Graph({ names, nodes, nodeHeights: nodeHeights.map(dm), edges, sides }, terrain, kerbLines.data)
+const graph = new Graph({ names, nodes, nodeHeights: nodeHeights.map(dm), edges, sides, decks }, terrain, kerbLines.data)
 const places = new Map<string, Place>()
 const famous = new Set(city.famous.map((n) => n.toLowerCase()))
 let tooFar = 0
@@ -435,7 +523,7 @@ if (city.footbridges.length) {
 }
 
 const data: CityData = {
-  builtFrom: roads.osm3s.timestamp_osm_base, heights: terrain.meta, names, nodes, nodeHeights: nodeHeights.map(dm), edges, sides, places: [...places.values()], footbridges,
+  builtFrom: roads.osm3s.timestamp_osm_base, heights: terrain.meta, names, nodes, nodeHeights: nodeHeights.map(dm), edges, sides, decks, places: [...places.values()], footbridges,
 }
 await writeFile(`${out}/city.json`, JSON.stringify(data))
 await writeFile(`${out}/heights.bin`, terrain.bytes())
@@ -443,7 +531,7 @@ await writeFile(`${out}/kerbs.bin`, kerbLines.data)
 
 const km = graph.edges.reduce((s, e) => s + e.len, 0) / 1000
 console.log(`${city.name}: ${edges.length} road pieces, ${km.toFixed(0)} km, ${names.length} street names`)
-console.log(`dropped ${rawEdges.length - kept.length} pieces that are cut off or one-way traps`)
+console.log(`dropped ${rawEdges.length - connected.length} pieces that are cut off or one-way traps`)
 console.log(`big roads lost inside the city: ${[...lost].map(([n, m]) => `${n} ${m.toFixed()} m`).join(', ') || 'none'}`)
 console.log(`${data.places.filter((p) => p.level === 'easy').length} easy and ${data.places.filter((p) => p.level === 'medium').length} medium places, ${tooFar} too far from a road`)
 console.log(`famous names not found: ${city.famous.filter((n) => !seenFamous.has(n.toLowerCase())).join(', ') || 'none'}`)

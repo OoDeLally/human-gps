@@ -12,7 +12,8 @@ export interface CityConfig {
   /** The Digital Technical Map of Czechia has the real kerbs. `region` is its code there. */
   survey?: { region: string; credit: string; creditUrl: string }
   imagery: { url: string; maxZoom: number; credit: string; creditUrl: string }
-  elevation: { exportUrl: string; credit: string }
+  /** `surfaceUrl` has the heights with everything that stands on the ground, such as bridges. */
+  elevation: { exportUrl: string; surfaceUrl?: string; credit: string }
   /** Visual height multiplier. Physics always uses real slopes. */
   exaggeration: number
   /**

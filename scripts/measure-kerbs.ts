@@ -188,7 +188,7 @@ function narrow(ring: Float64Array): boolean {
  * many of them. This puts one halfway, except where another road goes through.
  */
 export function middleBarriers(g: Graph): Shape[] {
-  const out: Shape[] = [], open = (e: Edge) => !e.tunnel && !e.bridge
+  const out: Shape[] = [], open = (e: Edge) => !e.tunnel && (!e.bridge || e.raised)
   for (const e of g.edges) {
     if (e.cls !== 0 || !e.oneway || !open(e)) continue
     const n = Math.max(1, Math.ceil(e.len / 4))
@@ -235,7 +235,7 @@ export function measureKerbs(g: Graph, shapes: Shape[]): Kerbs {
   const goesOn = (roads: Edge[], from: Ground, to: Ground, x: number, z: number) => roads.some((o) => {
     const p = g.project(o, x, z)
     // The road can change its level just before or after. But looking down from a bridge, that would find what is below it.
-    return p.d < GOES_ON && (o.bridge && decks.indexOf(to) > decks.indexOf(from) ? [0] : [0, -GOES_ON, GOES_ON]).some((by) => { const q = g.pointAt(o, p.along + by); return groundAt(q.x, q.z, o.bridge) === to })
+    return p.d < GOES_ON && (o.bridge && !o.raised && decks.indexOf(to) > decks.indexOf(from) ? [0] : [0, -GOES_ON, GOES_ON]).some((by) => { const q = g.pointAt(o, p.along + by); return groundAt(q.x, q.z, o.bridge) === to })
   })
   /** Kerb and room in one direction. `roads` are the ones connected to this spot. */
   const measure = (x: number, z: number, nx: number, nz: number, ground: Ground, walls: number[], roads: Edge[]) => {
@@ -339,7 +339,7 @@ export function measureKerbs(g: Graph, shapes: Shape[]): Kerbs {
       own.forEach((v, i) => {
         const guess = g.room(e, (e.len * i) / (own.length - 1), k), slot = kerbs.slot(e.id, i, k)
         // Both directions of a bridge meet in the middle.
-        if (!v || (e.twins.length && e.extra.side === k)) { put(slot, guess + CAR_HALF, guess); return }
+        if (!v || (!e.raised && e.twins.length && e.extra.side === k)) { put(slot, guess + CAR_HALF, guess); return }
         const kerb = Math.min(open[i] ? most : v.kerb, straight[i] ?? Infinity)
         put(slot, kerb, Math.min(v.car, kerb - CAR_HALF))
       })
