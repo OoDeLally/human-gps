@@ -28,6 +28,8 @@ const BELOW = 2
 const SEAM = 0.3
 /** On the other side of such a line there has to be a road this close, and connected within so many metres */
 const GOES_ON = 9
+/** The line can cross the road at a flat angle, so the road itself can get onto a bridge this much before or after */
+const SLANT = 2 * GOES_ON
 const LINKED = 40
 /** Share of a bridge that has to be in the survey */
 const MOSTLY = 0.8
@@ -234,8 +236,10 @@ export function measureKerbs(g: Graph, shapes: Shape[]): Kerbs {
   /** Whether the road goes on past a seam: a connected road lies on that level there. */
   const goesOn = (roads: Edge[], from: Ground, to: Ground, x: number, z: number) => roads.some((o) => {
     const p = g.project(o, x, z)
+    if (p.d >= GOES_ON) return false
     // The road can change its level just before or after. But looking down from a bridge, that would find what is below it.
-    return p.d < GOES_ON && (o.bridge && !o.raised && decks.indexOf(to) > decks.indexOf(from) ? [0] : [0, -GOES_ON, GOES_ON]).some((by) => { const q = g.pointAt(o, p.along + by); return groundAt(q.x, q.z, o.bridge) === to })
+    const down = decks.indexOf(to) > decks.indexOf(from), by = !down ? [0, -GOES_ON, GOES_ON, -SLANT, SLANT] : o.bridge && !o.raised ? [0] : [0, -GOES_ON, GOES_ON]
+    return by.some((b) => { const q = g.pointAt(o, p.along + b); return groundAt(q.x, q.z, o.bridge) === to })
   })
   /** Kerb and room in one direction. `roads` are the ones connected to this spot. */
   const measure = (x: number, z: number, nx: number, nz: number, ground: Ground, walls: number[], roads: Edge[]) => {

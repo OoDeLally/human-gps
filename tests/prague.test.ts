@@ -7,7 +7,7 @@ import { ribs } from '../src/core/footbridges.ts'
 import type { CityData } from '../src/core/format.ts'
 import { cityProjection } from '../src/core/geo.ts'
 import { roadAt } from '../src/debug/teleport.ts'
-import { isUnder } from '../src/render/structures.ts'
+import { isUnder, Structures } from '../src/render/structures.ts'
 import { isFine } from '../src/render/tiles.ts'
 import { g } from './bot.ts'
 
@@ -197,5 +197,39 @@ it('has no step between Wilsonova and the ramp that leaves it', () => {
       .filter(({ e, p }) => p.along > 0.1 && p.along < e.len - 0.1 && p.d < g.kerb(e, p, x, z)).map(({ e, p }) => g.heightOn(e, p.along, x, z))
     expect(heights.length, `${x}, ${z}`).toBeGreaterThan(1)
     expect(Math.max(...heights) - Math.min(...heights), `${x}, ${z}`).toBeLessThan(0.1)
+  }
+})
+
+it('stops the car along the outside of the curved ramp, not in waves beside it', () => {
+  const e = g.near(143.2, -1973.7, 10).find((o) => o.bridge && g.project(o, 143.2, -1973.7).d < 3)!
+  const border = new Border(g)
+  border.update(e, 143.2, -1973.7)
+  for (let s = 0; s < 20; s++) {
+    const p = g.pointAt(e, s), o = g.brink(e, s, 1), x = p.x - p.tz * o, z = p.z + p.tx * o
+    const gap = Math.min(...border.lines.flatMap((l) => l.points.map(([a, , b]) => Math.hypot(a - x, b - z))))
+    // There is about one point per metre, so up to half a metre is along the line.
+    expect(gap, `at ${s} m`).toBeLessThan(0.6)
+  }
+})
+
+it('has no dent in the kerb where Wilsonova goes onto the bridge at a flat angle', () => {
+  const kerb = (x: number, z: number) => {
+    const e = g.near(x, z, 10).find((o) => o.name === 'Wilsonova' && g.project(o, x, z).d < 1)!
+    return g.brink(e, g.project(e, x, z).along, -1)
+  }
+  // The survey has the kerb about 3.7 m from the middle all along here.
+  for (const [x, z] of [[162.9, -1958.8], [163.4, -1954.8], [163.7, -1952.9], [164.4, -1949]] as const) expect(kerb(x, z), `${x}, ${z}`).toBeGreaterThan(3.45)
+  // The outside of the ramp, high above another street
+  const e = g.near(157.5, -1935.2, 10).find((o) => o.bridge && o.name !== 'Wilsonova' && g.project(o, 157.5, -1935.2).d < 0.5)!
+  expect(g.brink(e, g.project(e, 157.5, -1935.2).along, 1)).toBeLessThan(4)
+})
+
+it('leaves no hole between the two halves of a bridge', () => {
+  const e = g.near(168.2, -1297.2, 10).find((o) => o.name === 'Wilsonova' && g.project(o, 168.2, -1297.2).d < 2)!
+  const decks = new Structures(g, 1.5, null as never, null as never)
+  for (let s = 20; s < e.len - 20; s += 10) {
+    const { offset, other, at } = g.middle(e, s)!, p = g.pointAt(e, s)
+    const back = Math.sign((p.x - at.x) * -at.tz + (p.z - at.z) * at.tx)
+    expect(decks.reach(e, s, Math.sign(offset)) + decks.reach(other, at.along, back), `at ${s} m`).toBeGreaterThan(2 * Math.abs(offset))
   }
 })

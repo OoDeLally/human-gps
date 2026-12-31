@@ -404,7 +404,12 @@ export class Graph {
   private beyond(e: Edge, p: Projected, x: number, z: number, car: boolean): number | null {
     if (!this.kerbs || this.guessed(e) || (p.along > 0.01 && p.along < e.len - 0.01)) return null
     const n = p.along > 0.01 ? e.b : e.a
-    return this.fixed[n] ? null : this.kerbs.around(n, x - p.x, z - p.z, car)
+    const far = this.fixed[n] ? null : this.kerbs.around(n, x - p.x, z - p.z, car), ids = this.byNode[n]!
+    if (far === null || ids.length !== 2) return far
+    // Beside the only road that goes on here, the kerb is the one measured along that road.
+    const o = this.edges[ids[0] === e.id ? ids[1]! : ids[0]!]!, q = this.project(o, x, z)
+    if (o === e || q.along < 0.01 || q.along > o.len - 0.01) return far
+    return Math.min(far, p.d - q.d + (car ? this.room(o, q.along, q.side) : this.brink(o, q.along, q.side)))
   }
 
   private width(e: Edge, along: number, side: number): number {

@@ -18,6 +18,8 @@ const SLAB = 1.2
 const LOW = 6.5
 /** Corners of two bridge pieces that meet are joined when they are closer than this */
 const BEND = 2
+/** The two halves of a bridge overlap this much, so no line shows between them */
+const OVERLAP = 0.1
 /** The wall has the colours that the photo shows this far outside of the lanes, where the parapet is */
 const PARAPET = 0.4
 /** An edge is open where another road reaches this far past it. Less is only a difference between two measurements. */
@@ -115,6 +117,8 @@ export class Structures {
   /** Kept when a bridge is built again, or it would hide the car for a moment */
   private readonly leasts = new Map<Edge, { value: number }>()
   private readonly car: { value: THREE.Vector3 }
+  /** Results of `widest`, two per edge */
+  private readonly widths = new Map<number, number>()
 
   constructor(g: Graph, exaggeration: number, colors: RoadColors, car: { value: THREE.Vector3 }) {
     this.g = g
@@ -218,7 +222,6 @@ export class Structures {
     const surface = e.tunnel ? solid : deck
     const joined = (n: number) => this.g.byNode[n]!.length >= 3
     const steps = Math.max(2, Math.ceil(e.len / (e.bridge ? 2 : 4)))
-    const widest = [this.widest(e, -1), this.widest(e, 1)] as const
     let last: number[] | null = null
     for (let i = 0; i <= steps; i++) {
       const s = (i / steps) * e.len
@@ -232,7 +235,7 @@ export class Structures {
       const heightAt = (o: number) => this.g.heightOn(e, s, ...spot(o)) * this.lift + 0.08
       const y = heightAt(0)
       // The deck ends exactly where the car is stopped.
-      const l = -(ends?.[0].far ?? Math.min(widest[0], this.g.brink(e, s, -1))), r = ends?.[1].far ?? Math.min(widest[1], this.g.brink(e, s, 1))
+      const l = -(ends?.[0].far ?? this.reach(e, s, -1)), r = ends?.[1].far ?? this.reach(e, s, 1)
       // Rails sink away at junctions to keep them open.
       const up = 0.7 * Math.min(1, joined(e.a) ? s / 18 : 1, joined(e.b) ? (e.len - s) / 18 : 1)
       // No rail where another road opens up, for example at a fork.
@@ -328,7 +331,7 @@ export class Structures {
     // Left and right swap when the other piece runs the other way.
     const turn = (e.b === n) === (o.a === n) ? 1 : -1
     const corner = (v: Edge, side: number) => {
-      const s = v.a === n ? 0 : v.len, p = this.g.pointAt(v, s), out = side * Math.min(this.widest(v, side), this.g.brink(v, s, side))
+      const s = v.a === n ? 0 : v.len, p = this.g.pointAt(v, s), out = side * this.reach(v, s, side)
       return [-p.tz * out, p.tx * out] as const
     }
     const both = [-1, 1].map((side) => {
@@ -341,14 +344,24 @@ export class Structures {
     return both.every((c) => c.far > 1) ? both as [Corner, Corner] : null
   }
 
+  /** From the line of a road to the edge of its deck. The two halves of a bridge meet in the middle. */
+  reach(e: Edge, along: number, side: number): number {
+    const kerb = this.g.brink(e, along, side), m = e.bridge ? this.g.middle(e, along) : null
+    if (m && m.offset * side > 0 && kerb > Math.abs(m.offset)) return Math.abs(m.offset) + OVERLAP
+    return Math.min(this.widest(e, side), kerb)
+  }
+
   /** Width of a bridge where it has an edge of its own. At a fork the kerb is the one of the other road, and the deck must not cover that. */
   private widest(e: Edge, side: number): number {
     if (!e.bridge) return Infinity
+    const at = e.id * 2 + (side < 0 ? 0 : 1), known = this.widths.get(at)
+    if (known !== undefined) return known
     let most = e.half + CAR_HALF
     for (let s = 0; s <= e.len; s += 2) {
       const p = this.g.pointAt(e, s), o = this.g.brink(e, s, side), out = side * (o + 0.5), x = p.x - p.tz * out, z = p.z + p.tx * out
-      if (o > most && !this.g.near(x, z, 15).some((v) => v !== e && this.g.project(v, x, z).d < v.half + CAR_HALF + 1.5)) most = o
+      if (o > most && !this.g.near(x, z, 15).some((v) => v !== e && !e.twins.includes(v.id) && this.g.project(v, x, z).d < v.half + CAR_HALF + 1.5)) most = o
     }
+    this.widths.set(at, most)
     return most
   }
 

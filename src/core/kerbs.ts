@@ -55,7 +55,9 @@ export class Kerbs {
 
   around(node: number, dx: number, dz: number, car: boolean): number | null {
     const f = ((Math.atan2(dz, dx) / (2 * Math.PI) + 1) % 1) * AROUND, i = Math.floor(f)
-    return this.mix(this.nodeSlot(node, i), this.nodeSlot(node, i + 1), f - i, car)
+    const k = car ? 1 : 0, t = f - i, u = this.data[this.nodeSlot(node, i) + k]!, v = this.data[this.nodeSlot(node, i + 1) + k]!
+    // The kerb runs straight from one to the next. Mixing the distances would bulge out where one direction just misses it.
+    return u && v ? (u * v) / (v + (u - v) * t) / 10 : null
   }
 
   widest(edge: number, a: number, b: number): number {

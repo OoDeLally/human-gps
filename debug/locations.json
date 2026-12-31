@@ -61,5 +61,12 @@
     "lon": 14.437219,
     "heading": 166,
     "alt": 191.2
+  },
+  {
+    "name": "weird hitbox flip",
+    "lat": 50.084868,
+    "lon": 14.435968,
+    "heading": 207,
+    "alt": 209.9
   }
 ]
