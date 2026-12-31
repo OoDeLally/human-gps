@@ -271,14 +271,16 @@ function run({ data, graph, proj, world }: Awaited<ReturnType<typeof load>>) {
   // Vite removes this whole block, and the files it imports, from production builds.
   if (import.meta.env.DEV) {
     const pause = (on: boolean) => { paused = on; held.clear() }
-    void Promise.all([import('./debug/menu.ts'), import('./debug/teleport.ts'), import('./debug/resume.ts')]).then(([{ installDebugMenu }, { roadAt }, { loadRide, saveRide }]) => {
+    void Promise.all([import('./debug/menu.ts'), import('./debug/teleport.ts'), import('./debug/resume.ts'), import('./debug/info.ts')]).then(([{ installDebugMenu }, { roadAt }, { loadRide, saveRide }, { debugInfo }]) => {
+      const here = () => {
+        const [lon, lat] = proj.toLonLat(drive.x, drive.z)
+        const round = (v: number, digits: number) => Number(v.toFixed(digits))
+        return { lat: round(lat, 6), lon: round(lon, 6), heading: Math.round((drive.heading * 180) / Math.PI + 360) % 360, alt: round(drive.y, 1) }
+      }
       debug = installDebugMenu({
         pause,
-        here: () => {
-          const [lon, lat] = proj.toLonLat(drive.x, drive.z)
-          const round = (v: number, digits: number) => Number(v.toFixed(digits))
-          return { lat: round(lat, 6), lon: round(lon, 6), heading: Math.round((drive.heading * 180) / Math.PI + 360) % 360, alt: round(drive.y, 1) }
-        },
+        here,
+        info: () => debugInfo(here(), drive, world.view, steer, `${innerWidth}x${innerHeight} @${devicePixelRatio}`, `${data.builtFrom} ${data.edges.length}`),
         go: (l) => {
           const [x, z] = proj.fromLonLat(l.lon, l.lat)
           const road = roadAt(graph, x, z, l.alt)

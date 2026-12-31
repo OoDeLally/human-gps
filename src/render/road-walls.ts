@@ -42,18 +42,22 @@ export class RoadWalls {
         }`,
     }))
     this.mesh.frustumCulled = false
-    this.mesh.renderOrder = 2
+    this.view(false)
   }
 
   update(d: Drive, y: number): void {
     ;(this.mesh.material.uniforms.car!.value as THREE.Vector3).set(d.x, y, d.z)
-    // Inside a tunnel the banks are only a backdrop, and must not be painted over the glow.
-    this.mesh.renderOrder = d.edge.tunnel ? 2.5 : 2
     d.border.update(d.edge, d.x, d.z)
     if (d.border === this.border && d.border.version === this.version) return
     this.border = d.border
     this.version = d.border.version
     this.rebuild(d.border.lines)
+  }
+
+  view(inside: boolean): void {
+    // After the ground above cut roads (2), which would be painted over the glow of a street on top of it.
+    // Inside a tunnel that ground is only a backdrop, so the glow comes even later.
+    this.mesh.renderOrder = inside ? 2.5 : 2.2
   }
 
   private rebuild(lines: Line[]): void {

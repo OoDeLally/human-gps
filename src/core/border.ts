@@ -17,6 +17,11 @@ const MEASURED = 250
 /** Loops around less than this are islands, and stay as they are */
 const ISLAND = 30
 
+/** Traffic islands up to this width are left out, and the car can drive over them */
+const THIN = 2
+/** The middle of the car is held back this far from an island. The drawn outline cuts off up to 2 m of a sharp tip. */
+const AROUND_ISLAND = CAR_HALF + 2.2
+
 /** One continuous line, about one point per metre */
 export interface Line {
   closed: boolean
@@ -27,6 +32,8 @@ export interface Line {
   /** Where each point was before smoothing, and how far the line now is outside the plain width of the road */
   from: [number, number][]
   moved: number[]
+  /** An island too thin to bother with. Not part of the edge. */
+  thin: boolean
 }
 
 /**
@@ -36,6 +43,8 @@ export interface Line {
  */
 export class Border {
   lines: Line[] = []
+  /** Outlines of the islands that were left out */
+  private islands: [number, number][][] = []
   /** Goes up whenever `lines` changes */
   version = 0
   private readonly g: Graph
@@ -48,7 +57,9 @@ export class Border {
   update(edge: Edge, x: number, z: number): void {
     if (edge.id === this.at.edge && Math.hypot(x - this.at.x, z - this.at.z) < REBUILD_AFTER) return
     this.at = { x, z, edge: edge.id }
-    this.lines = smoothOutline(this.g, this.g.reachable(edge, x, z, REACH), x, z, REACH)
+    const all = smoothOutline(this.g, this.g.reachable(edge, x, z, REACH), x, z, REACH)
+    this.lines = all.filter((l) => !l.thin)
+    this.islands = all.filter((l) => l.thin).map((l) => l.from)
     this.version++
   }
 
@@ -63,9 +74,49 @@ export class Border {
       const d = Math.hypot(ax + ux * t - x, az + uz * t - z)
       if (d < best) { best = d; moved = m[j]! + (m[i]! - m[j]!) * t }
     }
+    // The widths know nothing about islands that were left out. Another kerb beside one still counts.
+    if (best > CAR_HALF && this.islands.some((l) => reaches(l, x, z))) return FREE
     // Only at the edge. In the middle of a junction it has no meaning.
     return moved * Math.min(1, Math.max(0, (CAR_HALF + MOST_OUT + 3 - best) / 2))
   }
+}
+
+/** More than any road is wide, so nothing stops the car */
+const FREE = 50
+
+/** Whether a spot is on an island, or too close to it for the car */
+function reaches(island: [number, number][], x: number, z: number): boolean {
+  let odd = false
+  for (let i = 0; i < island.length; i++) {
+    const [ax, az] = island[i]!, [bx, bz] = island[(i + 1) % island.length]!, ux = bx - ax, uz = bz - az
+    const t = Math.min(1, Math.max(0, ((x - ax) * ux + (z - az) * uz) / (ux * ux + uz * uz || 1)))
+    if (Math.hypot(ax + ux * t - x, az + uz * t - z) < AROUND_ISLAND) return true
+    if (az > z !== bz > z && x < ax + ((z - az) / uz) * ux) odd = !odd
+  }
+  return odd
+}
+
+/**
+ * Thin islands between lanes. Barriers of highways, walls in tunnels and on
+ * bridges, and walls between roads at different heights are no islands.
+ */
+function isThin(g: Graph, { closed, points, outward }: Omit<Line, 'thin'>): boolean {
+  // One that sticks out of the area is cut open there. Its ends are as far apart as it is wide.
+  const a = points[0]!, b = points.at(-1)!
+  if (!closed && (points.length < 4 || Math.hypot(a[0] - b[0], a[2] - b[2]) > 2 * THIN)) return false
+  let area = 0, round = 0, way = 0
+  points.forEach(([ax, , az], i) => {
+    const [bx, , bz] = points[(i + 1) % points.length]!, [ox, oz] = outward[i]!
+    area += ax * bz - bx * az
+    round += Math.hypot(bx - ax, bz - az)
+    way += ox * (bz - az) - oz * (bx - ax)
+  })
+  // Away from the road has to be towards the middle, or it is the edge around a road.
+  if (Math.abs(area) / round > THIN || way * area > 0) return false
+  const beside = new Set(points.filter((_, i) => i % 4 === 0).flatMap(([x, , z]) => g.near(x, z, 8).filter((e) => g.project(e, x, z).d < 12)))
+  if ([...beside].some((e) => e.cls === 0 || e.tunnel || e.bridge)) return false
+  return points.every(([x, y, z], i) => points.every(([u, v, w], k) =>
+    Math.hypot(x - u, z - w) > 2 * THIN || outward[i]![0] * outward[k]![0] + outward[i]![1] * outward[k]![1] > -0.5 || Math.abs(y - v) < 0.7))
 }
 
 export function smoothOutline(g: Graph, roads: Edge[], x: number, z: number, radius: number): Line[] {
@@ -82,10 +133,10 @@ export function smoothOutline(g: Graph, roads: Edge[], x: number, z: number, rad
       return { x: px! + dx * k, z: pz! + dz * k, moved: past(px! + dx * k, pz! + dz * k) }
     })
     const next = (i: number, by: number) => place[closed ? (i + by + n) % n : Math.min(n - 1, Math.max(0, i + by))]!
-    return {
+    const line = {
       closed,
-      points: place.map((p, i) => [p.x, even[i]![1]!, p.z]),
-      outward: place.map((_, i) => {
+      points: place.map((p, i): [number, number, number] => [p.x, even[i]![1]!, p.z]),
+      outward: place.map((_, i): [number, number] => {
         const a = next(i, -1), b = next(i, 1), l = Math.hypot(b.x - a.x, b.z - a.z) || 1
         const nx = (b.z - a.z) / l, nz = -(b.x - a.x) / l
         return nx * even[i]![3]! + nz * even[i]![4]! < 0 ? [-nx, -nz] : [nx, nz]
@@ -93,6 +144,7 @@ export function smoothOutline(g: Graph, roads: Edge[], x: number, z: number, rad
       from: raw as [number, number][],
       moved: place.map((p) => p.moved),
     }
+    return { ...line, thin: isThin(g, line) }
   })
 }
 

@@ -1,5 +1,6 @@
 import type { Projection } from '../core/geo.ts'
 import type { Edge, Graph } from '../core/graph.ts'
+import { CAR_HALF } from '../core/outline.ts'
 import { tunnelOf } from '../core/portals.ts'
 import type { Rgb } from './structures.ts'
 
@@ -19,6 +20,11 @@ const HEAD_START = 4
 /** How much light is left deep inside, and how many metres it takes to get dark */
 const DEEP = 0.35
 const GETS_DARK = 25
+
+/** Colour of the side of a bridge until the photos are in */
+const SLAB: Rgb = [0.2, 0.2, 0.19]
+/** The edge of a bridge is sampled this far along from each of its ends, in metres */
+const ALONG_EDGE = 40
 
 /** RGBA bytes of one photo tile */
 export interface Pixels { width: number; height: number; data: ArrayLike<number> }
@@ -47,11 +53,14 @@ export function medianColor(samples: Rgb[]): Rgb | null {
   return [middle(0), middle(1), middle(2)]
 }
 
-/** Gives tunnel roads the colour that the road has in the photo in front of each mouth. */
+/** Gives tunnel roads the colour that the road has in the photo in front of each mouth, and the sides of bridges the colour of their edge. */
 export class RoadColors {
   private readonly groups = new Map<Edge, Group>()
   private readonly sampled = new Map<number, Promise<Rgb | null>>()
   private readonly tiles = new Map<string, Promise<Pixels | null>>()
+  private waiting = 0
+  /** Colour at the edge of the bridges that meet at a node, once it is known */
+  private readonly edges = new Map<number, { color: Rgb | null }>()
   private readonly mouths: number[] = []
   private readonly leads = new Map<number, Lead>()
   private readonly g: Graph
@@ -65,9 +74,46 @@ export class RoadColors {
     g.byNode.forEach((ids, n) => { if (this.isMouth(ids)) this.mouths.push(n) })
   }
 
-  /** Starts loading on the first call. Build again whatever used `at` when this number changes. */
+  /** Starts loading on the first call. Build again whatever used `at` or `side` when this number changes. */
   stamp(e: Edge): number {
-    return this.group(e).stamp
+    return e.bridge ? [e.a, e.b].filter((n) => this.edgeAt(n).color).length : this.group(e).stamp
+  }
+
+  /** Colour for the side of a bridge, taken from the edge of its lanes. Pieces that meet have the same colour there. */
+  side(e: Edge, along: number): Rgb {
+    const a = this.edgeAt(e.a).color, b = this.edgeAt(e.b).color, t = along / e.len
+    if (!a || !b) return a ?? b ?? SLAB
+    return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+  }
+
+  private edgeAt(node: number): { color: Rgb | null } {
+    const known = this.edges.get(node)
+    if (known) return known
+    const { g } = this, found: { color: Rgb | null } = { color: null }, spots: [number, number][] = []
+    this.edges.set(node, found)
+    for (const id of g.byNode[node]!) {
+      const e = g.edges[id]!
+      if (!e.bridge) continue
+      for (let d = 1; d < Math.min(e.len, ALONG_EDGE); d += 2) for (const side of [-1, 1]) for (const from of [0.4, 0.9]) {
+        const s = e.a === node ? d : e.len - d, p = g.pointAt(e, s), o = side * (g.room(e, s, side) + CAR_HALF - from)
+        spots.push([p.x - p.tz * o, p.z + p.tx * o])
+      }
+    }
+    void this.median(spots).then((color) => { found.color = color })
+    return found
+  }
+
+  private async median(spots: [number, number][]): Promise<Rgb | null> {
+    return medianColor(await this.photo(spots))
+  }
+
+  /** What the photo shows at some spots, from 0 to 255. Empty where there is no photo. */
+  async photo(spots: [number, number][]): Promise<Rgb[]> {
+    this.waiting++
+    const all = await Promise.all(spots.map(([x, z]) => this.pixel(x, z)))
+    // The colours are kept, the photos are not needed again.
+    if (!--this.waiting) this.tiles.clear()
+    return all.filter((c) => c !== null)
   }
 
   /** Road colour at a spot in a tunnel: a blend of all its mouths, the closest one counting most. */
@@ -152,11 +198,8 @@ export class RoadColors {
     if (!color) {
       const { nodeX, nodeZ } = this.g
       const beside = this.mouths.filter((n) => Math.hypot(nodeX[n]! - nodeX[node]!, nodeZ[n]! - nodeZ[node]!) < SIDE_BY_SIDE)
-      color = Promise.all(beside.flatMap((n) => this.spots(n)).map(([x, z]) => this.pixel(x, z)))
-        .then((all) => medianColor(all.filter((c) => c !== null)))
+      color = this.median(beside.flatMap((n) => this.spots(n)))
       this.sampled.set(node, color)
-      // The colours are kept, the photos are not needed again.
-      void color.then(() => this.tiles.clear())
     }
     return color
   }

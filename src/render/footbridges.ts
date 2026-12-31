@@ -54,8 +54,7 @@ export class Footbridges {
   }
 
   /** Returns the repainted ground below the bridges, closest first. */
-  update(x: number, z: number, opacity: number, photos: Photo[]): Patch[] {
-    this.group.visible = opacity > 0.01
+  update(x: number, z: number, photos: Photo[]): Patch[] {
     const far = (b: { x: number; z: number }) => Math.hypot(b.x - x, b.z - z)
     for (const b of this.all) {
       const d = far(b)
@@ -66,8 +65,6 @@ export class Footbridges {
       }
       if (!b.live) this.group.add((b.live = this.build(b.ribs)).group)
       paint(b.live, photos, this.car)
-      b.live.solid.material.opacity = opacity
-      for (const m of b.live.photos.values()) m.material.uniforms.opacity!.value = opacity
       if (d < PATCH_RADIUS && !b.asked) {
         b.asked = true
         // Without it the bridge is seen twice, which is no reason to stop the game.

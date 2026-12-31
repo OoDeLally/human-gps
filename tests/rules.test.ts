@@ -1,21 +1,23 @@
 import { describe, expect, it, vi } from 'vitest'
 import { cityProjection } from '../src/core/geo.ts'
+import { debugInfo } from '../src/debug/info.ts'
 import { parseLocations } from '../src/debug/locations.ts'
 import { Drive, wrapAngle } from '../src/core/drive.ts'
 import { FLAG, type PackedEdge } from '../src/core/format.ts'
-import { measureKerbs, type Shape } from '../scripts/measure-kerbs.ts'
+import { across, measureKerbs, type Shape } from '../scripts/measure-kerbs.ts'
 import { parkingOf, roadSides } from '../scripts/road-sides.ts'
-import { Graph, halfWidth, laneEdge, laneLines } from '../src/core/graph.ts'
+import { Graph, type Edge, halfWidth, laneEdge, laneLines } from '../src/core/graph.ts'
 import { noEntries } from '../src/core/no-entry.ts'
 import { smoothOutline } from '../src/core/border.ts'
 import { CAR_HALF, roadOutline } from '../src/core/outline.ts'
-import { openness, tunnelOf } from '../src/core/portals.ts'
+import { fadeEnds, insideness, openness, tunnelOf } from '../src/core/portals.ts'
 import { shortestRoute } from '../src/core/routing.ts'
 import { Terrain } from '../src/core/terrain.ts'
 import { bankAt, Banks, HANGS_AT } from '../src/core/banks.ts'
 import { beside, curveThrough, ribs } from '../src/core/footbridges.ts'
 import { lineAngle } from '../src/render/footbridges.ts'
 import { smoothCurve } from '../src/core/smooth.ts'
+import { isWater } from '../src/render/below.ts'
 import { medianColor, RoadColors } from '../src/render/road-colors.ts'
 import type { Rgb } from '../src/render/structures.ts'
 import { sharpenMouths, tunnelMouths } from '../scripts/tunnel-mouths.ts'
@@ -236,6 +238,38 @@ it('gives each side of a street its own width', () => {
   }
 })
 
+describe('view at a tunnel mouth', () => {
+  // A tunnel for each direction, 8 m apart, and one mouth 10 m further out than the other.
+  const g = new Graph({
+    names: ['Tube'], nodes: [-500, 0, 0, 0, 2000, 0, 2500, 0, 2500, 80, 2100, 80, 0, 80, -500, 80], nodeHeights: Array(8).fill(0),
+    edges: [[0, 1, 0, 4, FLAG.oneway, 29, 50], [1, 2, 0, 4, FLAG.oneway | FLAG.tunnel, 29, 50], [2, 3, 0, 4, FLAG.oneway, 29, 50],
+      [4, 5, 0, 4, FLAG.oneway, 29, 50], [5, 6, 0, 4, FLAG.oneway | FLAG.tunnel, 29, 50], [6, 7, 0, 4, FLAG.oneway, 29, 50]] as PackedEdge[],
+  }, new Terrain({ x0: -5000, z0: -5000, dx: 5000, dz: 5000, w: 3, h: 3 }, new Int16Array(9)))
+  const t = tunnelOf(g, g.edges[1]!), ends = fadeEnds(g, t, () => true)
+
+  it('knows the mouths of both tubes', () => {
+    expect(t.portals).toHaveLength(4)
+    expect(tunnelOf(g, g.edges[4]!).portals).toHaveLength(4)
+  })
+
+  it('changes little by little, in every lane and across them', () => {
+    for (const z of [0, 2, 4, 6, 8]) {
+      expect(insideness(t.portals, ends, 100, z)).toBe(1)
+      expect(insideness(t.portals, ends, 215, z)).toBe(0)
+      for (let x = 100; x < 215; x += 0.5) {
+        const here = insideness(t.portals, ends, x, z)
+        expect(Math.abs(insideness(t.portals, ends, x + 0.5, z) - here)).toBeLessThan(0.05)
+        expect(Math.abs(insideness(t.portals, ends, x, z + 0.25) - here)).toBeLessThan(0.05)
+      }
+    }
+  })
+
+  it('is quicker below a steep hill', () => {
+    expect(Math.max(...fadeEnds(g, t, () => false))).toBeLessThan(10)
+    expect(Math.min(...ends)).toBeGreaterThan(20)
+  })
+})
+
 describe('measured kerbs', () => {
   const box = (x0: number, z0: number, x1: number, z1: number) => Float64Array.from([x0, z0, x1, z0, x1, z1, x0, z1, x0, z0])
   const road = (...rings: Float64Array[]): Shape => ({ kind: 'road', level: 0, rings })
@@ -269,6 +303,38 @@ describe('measured kerbs', () => {
     const d = new Drive(g, { x: 30, z: 9, heading: Math.PI / 2, edge: 0 })
     for (let i = 0; i < 600 && d.x < 90; i++) d.step(1 / 60, { steer: 0, gas: true, brake: false, handbrake: false })
     expect(d.x).toBeGreaterThan(89)
+  })
+
+  it('leaves out thin traffic islands, and lets the car drive over them', () => {
+    // Two one-way roads 8 m apart that meet at one end, with an island between them
+    const pair = (cls: 0 | 1) => ({ names: [], nodes: [0, 0, 1000, 0, 1000, 80, 0, 80], nodeHeights: [0, 0, 0, 0],
+      edges: [[0, 1, -1, cls, FLAG.oneway, 29, 50], [2, 3, -1, cls, FLAG.oneway, 29, 50], [1, 2, -1, cls, 0, 29, 50]] as PackedEdge[] })
+    const across = (cls: 0 | 1, width: number) => {
+      const plain = new Graph(pair(cls), flat), island = box(35, 4 - width / 2, 65, 4 + width / 2)
+      const g = new Graph(pair(cls), flat, measureKerbs(plain, [road(box(-10, -4, 110, 12), island)]).data)
+      const d = new Drive(g, { x: 50, z: 0, heading: Math.PI, edge: 0 })
+      const drawn = smoothOutline(g, g.edges, 50, 0, 80).some((l) => !l.thin && l.points.some(([x, , z]) => x > 40 && x < 60 && z > 1 && z < 7))
+      for (let i = 0; i < 240 && d.z < 9; i++) d.step(1 / 60, { ...gas, gas: d.speed < 6 })
+      return { drawn, crossed: d.z >= 9 }
+    }
+    expect(across(1, 1.5)).toEqual({ drawn: false, crossed: true })
+    expect(across(1, 5)).toEqual({ drawn: true, crossed: false })
+    // Between both directions of a highway there is a barrier.
+    expect(across(0, 1.5)).toEqual({ drawn: true, crossed: false })
+  })
+
+  it('stops at a crash barrier in the middle of the road', () => {
+    const g = build([road(box(-10, -4, 110, 12)), { kind: 'barrier', level: 0, rings: [Float64Array.from([-10, 5, 110, 5])] }]), e = g.edges[0]!
+    expect(g.kerb(e, g.project(e, 50, 2), 50, 2)).toBeCloseTo(5, 1)
+  })
+
+  it('keeps both directions of a highway apart, but leaves crossings open', () => {
+    // Two carriageways 12 m apart, and a road across both at 200 m.
+    const highway = { names: ['Fast', 'Across'], nodes: [0, 0, 4000, 0, 4000, 120, 0, 120, 2000, -500, 2000, 800], nodeHeights: [0, 0, 0, 0, 0, 0],
+      edges: [[0, 1, 0, 0, FLAG.oneway, 29, 80], [2, 3, 0, 0, FLAG.oneway, 29, 80], [4, 5, 1, 4, 0, 29, 50]] as PackedEdge[] }
+    const plain = new Graph(highway, flat), g = new Graph(highway, flat, measureKerbs(plain, [road(box(-10, -5, 410, 17))]).data), e = g.edges[0]!
+    expect(g.kerb(e, g.project(e, 100, 2), 100, 2)).toBeCloseTo(6, 1)
+    expect(g.kerb(e, g.project(e, 200, 2), 200, 2)).toBeGreaterThan(10)
   })
 
   it('refuses kerbs of another road map', () => {
@@ -412,6 +478,41 @@ it('takes the colour of a tunnel road from the photo in front of each mouth', as
   expect(medianColor([])).toBeNull()
 })
 
+it('gives the side of a bridge the colour of its edge', async () => {
+  const flat = new Terrain({ x0: -5000, z0: -5000, dx: 5000, dz: 5000, w: 3, h: 3 }, new Int16Array(9))
+  // Two pieces of one bridge going east, 100 m each
+  const g = new Graph({ names: [], nodes: [0, 0, 1000, 0, 2000, 0], nodeHeights: [0, 0, 0], edges: [[0, 1, -1, 1, FLAG.bridge, 55, 50], [1, 2, -1, 1, FLAG.bridge, 55, 50]] }, flat)
+  const p = cityProjection([50.035, 14.35, 50.115, 14.52])
+  // Red in the middle of the road, grey at its edges, and getting lighter towards the east
+  const colors = new RoadColors(g, p, async (z, tx, ty) => {
+    const [x0, z0] = p.tileOrigin(z, tx, ty), size = p.tileSize(z), data: number[] = []
+    for (let j = 0; j < 256; j++) for (let i = 0; i < 256; i++) {
+      const x = x0 + (i / 256) * size, grey = x < 50 ? 100 : x < 150 ? 130 : 160
+      data.push(...(Math.abs(z0 + (j / 256) * size) < 4 ? [200, 0, 0] : [grey, grey, grey]), 255)
+    }
+    return { width: 256, height: 256, data }
+  })
+  const [first, second] = g.edges as [Edge, Edge]
+  expect(colors.stamp(first)).toBe(0)
+  await vi.waitFor(() => expect(colors.stamp(first)).toBe(2))
+  colors.stamp(second)
+  await vi.waitFor(() => expect(colors.stamp(second)).toBe(2))
+  const [r, green, b] = colors.side(first, 0)
+  expect([green, b]).toEqual([r, r])
+  expect(colors.side(first, first.len)).toEqual(colors.side(second, 0))
+  expect(colors.side(second, second.len)[0]).toBeGreaterThan(r)
+})
+
+it('tells water from trees and roads in the photo', () => {
+  const pixels = (light: (i: number) => number) => Array.from({ length: 12 }, (_, i): Rgb => [light(i) - 5, light(i), light(i) + 5])
+  expect(isWater(pixels((i) => 55 + (i % 3)))).toBe(true)
+  // A boat
+  expect(isWater(pixels((i) => (i ? 55 : 200)))).toBe(true)
+  expect(isWater(pixels((i) => 40 + i * 3))).toBe(false)
+  expect(isWater(pixels(() => 110))).toBe(false)
+  expect(isWater([])).toBe(false)
+})
+
 it('starts both directions of a tunnel road level with each other', () => {
   const flat = new Terrain({ x0: -5000, z0: -5000, dx: 5000, dz: 5000, w: 3, h: 3 }, new Int16Array(9))
   // Eastbound goes in at x = 0, westbound comes out at x = 90 dm, 7 m to the left.
@@ -466,6 +567,17 @@ describe('smooth bank edges', () => {
     expect(Math.max(...line) - Math.min(...line)).toBeLessThan(1)
     expect(Math.max(...tops) - Math.min(...tops)).toBeLessThan(0.5)
   })
+})
+
+it('describes the spot and the view for a screenshot', () => {
+  const d = new Drive(square(), { x: 50, z: 1, heading: Math.PI / 2, edge: 0 })
+  const text = debugInfo({ lat: 50.1, lon: 14.4, alt: 500, heading: 90 }, d, { yaw: -Math.PI / 2, inside: 0.256 }, -0.5, '800x600 @2', 'v1')
+  expect(text.split('\n')).toEqual([
+    'gps 50.100000, 14.400000  alt 500.0  heading 90',
+    'edge 0 at 50.0 of 200.0 m  Bottom',
+    'x 50.0  z 1.0  speed 0  steer -0.5  camera 270  inside 0.26',
+    'screen 800x600 @2  map v1',
+  ])
 })
 
 describe('footbridges', () => {
@@ -638,4 +750,30 @@ it('keeps the car on the road', () => {
     d.step(1 / 60, { steer: Math.sin(i / 20), gas: true, brake: false, handbrake: false })
     expect(g.project(d.edge, d.x, d.z).d).toBeLessThanOrEqual(d.edge.half + 0.5)
   }
+})
+
+it('the two directions of a bridge are one level road', () => {
+  // The far end is 1 m higher on one side.
+  const g = new Graph({
+    names: ['Split'], nodes: [0, 0, 1000, 0, 1000, -100, 0, -100], nodeHeights: [0, 0, 10, 0],
+    edges: [[0, 1, 0, 1, FLAG.bridge | FLAG.oneway, 29, 50], [2, 3, 0, 1, FLAG.bridge | FLAG.oneway, 29, 50]],
+  }, new Terrain({ x0: -5000, z0: -5000, dx: 5000, dz: 5000, w: 3, h: 3 }, new Int16Array(9)))
+  const [a, b] = g.edges as [Edge, Edge]
+  expect(a.twins).toEqual([b.id])
+  // No streets here, so nothing holds the ends either.
+  for (const x of [5, 30, 50, 70, 95]) {
+    expect(Math.abs(g.heightOn(a, x, x, 0) - g.heightOn(b, 100 - x, x, -10))).toBeLessThan(0.1)
+    expect(g.heightOn(a, x, x, -5)).toBeCloseTo(g.heightOn(b, 100 - x, x, -5), 5)
+  }
+})
+
+it('closes the mouth of a side road straight from corner to corner', () => {
+  const kerbs = [4, 4, 4.5, 6, 16, 16, 6, 5, 5, 5], at = kerbs.map((_, i) => i * 2), wide = kerbs.map((k) => k === 16)
+  const closed = across(kerbs, wide, at).map((v, i) => v ?? kerbs[i]!)
+  expect(Math.max(...closed)).toBeLessThanOrEqual(5.01)
+  closed.forEach((v, i) => { if (i) expect(v).toBeGreaterThanOrEqual(closed[i - 1]! - 0.01) })
+  // A long opening is a square, and nothing else changes.
+  const square = [4, 4, ...Array<number>(20).fill(16), 4, 4]
+  expect(across(square, square.map((k) => k === 16), square.map((_, i) => i * 2)).some((v) => v !== undefined)).toBe(false)
+  expect(across(kerbs, kerbs.map(() => false), at).some((v) => v !== undefined)).toBe(false)
 })

@@ -1,6 +1,7 @@
 import { FLAG, type CityData, type RoadClass } from './format.ts'
 import { Kerbs } from './kerbs.ts'
 import type { Terrain } from './terrain.ts'
+import { levelDecks, SAME_LEVEL } from './decks.ts'
 
 export interface Edge {
   id: number
@@ -100,6 +101,8 @@ export class Graph {
   private readonly grid = new Map<number, number[]>()
   private readonly kerbs: Kerbs | null
   private readonly wide: number[] = []
+  /** Heights at equal steps along each bridge */
+  private readonly decks: Map<Edge, Float64Array> | null = null
   /** Nodes at the end of a bridge or tunnel, or right in front of one */
   private readonly fixed: Uint8Array
   /** Results of `joint`, four per edge */
@@ -163,6 +166,9 @@ export class Graph {
       const o = this.edges[id]!
       if (!o.twins.includes(e.id) && (e.bridge || e.tunnel || o.len < e.len * 2)) o.twins.push(e.id)
     }
+    const { decks, nodes } = levelDecks(this)
+    for (const [n, h] of nodes) this.nodeH[n] = h
+    this.decks = decks
   }
 
   pointAt(e: Edge, along: number): { x: number; z: number; tx: number; tz: number } {
@@ -175,15 +181,45 @@ export class Graph {
     return { x: ax + vx * t, z: az + vz * t, tx: vx / l, tz: vz / l }
   }
 
-  /** Real road surface height. Bridges and tunnels run straight between their ends. */
+  /** Real road surface height. Tunnels run straight between their ends, bridges too unless `levelDecks` moved them. */
   heightOn(e: Edge, along: number, x: number, z: number): number {
     if (!e.bridge && !e.tunnel) {
       // The ground right beside a mouth can belong to a road above. Stay on our own level.
-      const h = this.terrain.at(x, z), n = along < e.len / 2 ? e.a : e.b, d = Math.min(along, e.len - along)
+      const h = this.onTop(e, along, x, z), n = along < e.len / 2 ? e.a : e.b, d = Math.min(along, e.len - along)
       return d < 8 && this.isMouth(n) ? Math.min(h, this.nodeH[n]! + 1 + d * 0.15) : h
     }
     const t = e.len ? Math.min(1, Math.max(0, along / e.len)) : 0
+    const deck = this.decks?.get(e)
+    if (deck) {
+      const at = t * (deck.length - 1), i = Math.min(deck.length - 2, Math.floor(at))
+      return deck[i]! + (deck[i + 1]! - deck[i]!) * (at - i) + this.lean(e, along, x, z)
+    }
     return this.nodeH[e.a]! * (1 - t) + this.nodeH[e.b]! * t
+  }
+
+  /**
+   * Height of the ground for a normal street. Where a road below was cut into
+   * the ground, a street above still runs on the ground from before.
+   */
+  private onTop(e: Edge, along: number, x: number, z: number): number {
+    const h = this.terrain.at(x, z), bank = this.terrain.bank(x, z)
+    if (bank === null || bank <= h) return h
+    const p = this.pointAt(e, along), own = this.terrain.at(p.x, p.z)
+    return Math.abs(bank - own) < Math.abs(h - own) ? bank : h
+  }
+
+  /**
+   * The ground at the end of a bridge can be higher on one side. There the two
+   * directions lean towards each other, so they meet in the middle.
+   */
+  private lean(e: Edge, along: number, x: number, z: number): number {
+    if (!e.twins.length) return 0
+    const p = this.pointAt(e, along), right = (x - p.x) * -p.tz + (z - p.z) * p.tx
+    if (Math.abs(right) < 0.01) return 0
+    const m = this.middle(e, along)
+    if (!m || m.offset * right <= 0) return 0
+    const off = this.heightOn(m.other, m.at.along, m.at.x, m.at.z) - this.heightOn(e, along, p.x, p.z)
+    return Math.abs(off) > SAME_LEVEL ? 0 : (off / 2) * Math.min(1, right / m.offset)
   }
 
   /**

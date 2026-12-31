@@ -6,6 +6,10 @@ const CELL = 1.25
 const KERB = 6
 /** Distances are only needed close to the edge, so they are capped here. */
 const CAP = KERB
+/** Roads this far above or below each other have separate edges, in metres */
+const LEVEL = 3.5
+/** Ground past the end of a street that is this far off its level belongs to something else */
+const OFF = 1
 
 export interface Outline {
   /** x, y, z, x, y, z per piece. Neighbouring pieces share their end points exactly. */
@@ -48,8 +52,10 @@ export function roadOutline(g: Graph, roads: Edge[], cx: number, cz: number, rad
       const f = p.d - g.kerb(e, p, x, z)
       if (f >= CAP || g.pastMouth(e, p, x, z)) continue
       const k = j * n + i
-      const y = e.bridge || e.tunnel ? g.heightOn(e, p.along, p.x, p.z) : g.terrain.at(x, z)
-      if (!Number.isNaN(height[k]!) && Math.abs(height[k]! - y) > 5) continue
+      // The round end of a street reaches past it, for example onto a bridge far above the ground there.
+      const own = g.heightOn(e, p.along, p.x, p.z), past = p.along < 0.01 || p.along > e.len - 0.01
+      const here = e.bridge || e.tunnel ? own : g.heightOn(e, p.along, x, z), y = past && Math.abs(here - own) > OFF ? own : here
+      if (!Number.isNaN(height[k]!) && Math.abs(height[k]! - y) > LEVEL) continue
       const ox = (x - p.x) / (p.d || 1), oz = (z - p.z) / (p.d || 1), real = g.measured(e, p.along) ? 1 : 0, wall = e.bridge || e.tunnel || real ? 1 : 0
       const before = plain[k]!
       // Round kerbs between streets that cross, where nobody measured them. Pieces of the same street face the same way and get none.

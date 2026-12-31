@@ -7,6 +7,7 @@ const KEY = 'debug-options'
 /** Every switch in the menu. Add a line here to get a new one. */
 const OPTIONS = {
   noPolice: { label: 'No police', help: 'Drive the wrong way without being stopped' },
+  info: { label: 'Show position', help: 'Keeps the exact spot and view on screen, for screenshots' },
   resume: { label: 'Resume after reload', help: 'Reloading the page continues the same trip where the car was' },
 }
 export type DebugOptions = Record<keyof typeof OPTIONS, boolean>
@@ -18,9 +19,17 @@ function load(): DebugOptions {
 }
 
 /** Debug menu on ~. Only loaded by the dev server, see main.ts. Returns the live options. */
-export function installDebugMenu(host: TeleportHost & { pause(on: boolean): void }): DebugOptions {
+export function installDebugMenu(host: TeleportHost & { pause(on: boolean): void; info(): string }): DebugOptions {
   const options = load()
   const badge = el('div', { className: 'debug-badge' })
+  const info = el('div', { className: 'debug-info', hidden: true })
+  /** Every frame, so it always belongs to the picture around it. */
+  const follow = () => {
+    info.hidden = !options.info
+    if (!options.info) return
+    info.textContent = host.info()
+    requestAnimationFrame(follow)
+  }
   const mark = () => {
     const on = Object.entries(OPTIONS).filter(([k]) => options[k as keyof DebugOptions]).map(([, o]) => o.label)
     badge.textContent = on.length ? `Debug: ${on.join(', ')}` : ''
@@ -29,6 +38,7 @@ export function installDebugMenu(host: TeleportHost & { pause(on: boolean): void
     const id = k as keyof DebugOptions
     const box = el('input', { type: 'checkbox', checked: options[id], onchange: () => {
       options[id] = box.checked
+      if (id === 'info' && box.checked) follow()
       localStorage.setItem(KEY, JSON.stringify(options))
       mark()
     } })
@@ -37,8 +47,9 @@ export function installDebugMenu(host: TeleportHost & { pause(on: boolean): void
   const teleport = teleportSection(host, () => open(false))
   const panel = el('section', { className: 'debug-menu', hidden: true, ariaLabel: 'Debug menu' }, 
     el('div', { className: 'switches' }, el('h2', { textContent: 'Debug' }), ...rows), teleport.root)
-  document.body.append(panel, badge)
+  document.body.append(badge, info, panel)
   mark()
+  follow()
 
   function open(on: boolean): void {
     panel.hidden = !on

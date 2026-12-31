@@ -4,9 +4,10 @@ import { WORLD_SPEED, type Drive } from '../core/drive.ts'
 import type { Footbridge } from '../core/format.ts'
 import type { Projection } from '../core/geo.ts'
 import type { Graph } from '../core/graph.ts'
-import { openness, tunnelOf, type Mouth, type Portal, type Tunnel } from '../core/portals.ts'
+import { fadeEnds, insideness, openness, tunnelOf, type Mouth, type Tunnel } from '../core/portals.ts'
 import { makeCar } from './car.ts'
-import { Entrances } from './entrances.ts'
+import { Blend } from './blend.ts'
+import { Entrances, type Cut } from './entrances.ts'
 import { Footbridges } from './footbridges.ts'
 import { photoLoader, RoadColors } from './road-colors.ts'
 import { RoadWalls } from './road-walls.ts'
@@ -21,6 +22,8 @@ const DARK = new THREE.Color(0x14161a)
 const CAM_UP = 47
 const CAM_BACK = 37
 const CAM_AHEAD = 13
+/** Signs above a tunnel are gone this much sooner than the hill they stand on */
+const SIGNS_SOONER = 6
 
 export class World {
   readonly renderer: THREE.WebGLRenderer
@@ -42,17 +45,22 @@ export class World {
   private readonly goal: THREE.Mesh
   private readonly lift: number
   private readonly graph: Graph
-  private portals: Portal[] | null = null
+  private readonly blend = new Blend()
+  /** The tunnel the car is in, or was in last */
   private tunnel: Tunnel | null = null
-  private tunnelFor = -1
+  private fadeEnds: number[] = []
+  /** Direction of the camera, and how far the view has changed to the one inside a tunnel. For the debug menu. */
+  get view(): { yaw: number; inside: number } {
+    return { yaw: this.yaw, inside: this.inside }
+  }
+
+  private inside = 0
   private yaw = 0
   private y = 0
   private pitch = 0
   private roll = 0
   private spin = 0
   private fresh = true
-  /** 0 out in the open, 1 in a tunnel, and in between for a moment after a change */
-  private dark = 0
   private hintBearing: number | null = null
 
   constructor(canvas: HTMLCanvasElement, city: CityConfig, graph: Graph, proj: Projection, footbridges: Footbridge[]) {
@@ -65,7 +73,7 @@ export class World {
     this.noEntry = new NoEntrySigns(graph, this.lift)
     this.walls = new RoadWalls(this.lift)
     const colors = new RoadColors(graph, proj, photoLoader(city.imagery.url))
-    this.structures = new Structures(graph, this.lift, colors)
+    this.structures = new Structures(graph, this.lift, colors, this.ground.car)
     this.entrances = new Entrances(graph, this.lift, colors, this.structures)
     this.footbridges = new Footbridges(footbridges, graph, proj, this.lift, photoLoader(city.imagery.url), city.imagery.maxZoom, this.ground.car)
 
@@ -138,7 +146,6 @@ export class World {
     const side = (o: number) => this.graph.heightOn(d.edge, d.along, d.x + sx * o, d.z + sz * o)
     const bank = Math.atan(((side(1.5) - side(-1.5)) / 3) * this.lift)
     this.roll += (bank + steer * Math.min(1, Math.abs(d.speed) / 18) * 0.05 - this.roll) * ease(6)
-    this.dark += ((d.edge.tunnel ? 1 : 0) - this.dark) * ease(7)
     this.fresh = false
 
     const t = this.taxi
@@ -153,36 +160,27 @@ export class World {
     this.camera.position.set(d.x - fx * CAM_BACK, this.y + CAM_UP, d.z - fz * CAM_BACK)
     this.camera.lookAt(d.x + fx * CAM_AHEAD, this.y, d.z + fz * CAM_AHEAD)
 
-    const tunnel = d.edge.tunnel
-    if (d.edge.id !== this.tunnelFor) {
-      this.tunnelFor = d.edge.id
-      this.tunnel = tunnel ? tunnelOf(this.graph, d.edge) : null
+    if (d.edge.tunnel && !this.tunnel?.edges.includes(d.edge)) {
+      this.tunnel = tunnelOf(this.graph, d.edge)
+      this.fadeEnds = fadeEnds(this.graph, this.tunnel, (m, depth) => this.inSight(m, depth))
     }
-    this.portals = this.tunnel ? this.cutGround(this.tunnel, d) : null
-    // After a tunnel, its dark part stays where it was until it has faded out.
-    if (!this.tunnel && this.dark < 0.01) this.ground.tunnel(null)
-    this.ground.entrances(this.entrances.update(d.x, d.z, tunnel), !tunnel)
+    // Only the spot of the car counts, so the view changes as fast as the car moves, and never jumps.
+    const inside = d.edge.tunnel && this.tunnel ? insideness(this.tunnel.portals, this.fadeEnds, d.x, d.z) : 0
+    this.inside = inside
+    const cuts = this.entrances.update(d.x, d.z)
     this.ground.carAt(d.x, this.y, d.z)
-    this.sky.lerpColors(SKY, DARK, 1 - (1 - this.dark) ** 2.2)
-    this.ground.fade(this.dark, DARK, tunnel)
-    this.fog.color.copy(this.sky)
 
     // Look further ahead at speed, so the photo is sharp before the car gets there.
     const ahead = 40 + Math.max(0, d.speed) * 2.5
     this.ground.update(d.x + fx * ahead, d.z + fz * ahead)
     this.signs.update(d.x + fx * 25, d.z + fz * 25)
     this.noEntry.update(d.x + fx * 25, d.z + fz * 25)
-    const { portals } = this
-    const outside = portals && ((s: { x: number; z: number }) => openness(portals, s.x, s.z) > 0.5)
-    this.signs.filter(outside)
-    this.noEntry.filter(outside)
     this.walls.update(d, this.y)
     this.skids.update(d.skidding, d.x, this.y, d.z, d.heading)
     const photos = this.ground.photos()
-    this.structures.update(d.x, d.z, d.y, d.edge, photos)
-    this.structures.fill(d.border, d.edge.tunnel)
-    // They fade with the photo when the car goes into a tunnel.
-    this.ground.patch(this.footbridges.update(d.x, d.z, 1 - this.dark, photos))
+    this.structures.update(d.x, d.z, d.y, d.edge, photos, d.edge.tunnel)
+    if (d.edge.tunnel) this.structures.fill(d.border)
+    this.ground.patch(this.footbridges.update(d.x, d.z, photos))
 
     this.arrow.visible = this.hintBearing !== null
     if (this.hintBearing !== null) {
@@ -192,14 +190,54 @@ export class World {
     }
     const blink = Math.floor(performance.now() / 130) % 2
     this.police.beacons.forEach((m, i) => m.color.setHex(i === blink ? 0x3f78ff : 0x0b1c55))
+    // Near a mouth both views are drawn, and the one from outside lies on top, more or less see-through.
+    if (inside < 1) this.draw(null, d, cuts, 1 - inside * SIGNS_SOONER)
+    if (inside > 0) {
+      if (inside < 1) this.blend.keep(this.renderer)
+      this.draw(this.tunnel, d, cuts, 0)
+      if (inside < 1) this.blend.show(this.renderer, inside, new THREE.Vector3(d.x, this.y, d.z).project(this.camera))
+    }
+  }
+
+  /** Whether the hill stays well below the camera for a car this deep in a tunnel. The way there is about straight. */
+  private inSight(m: Mouth, depth: number): boolean {
+    const { terrain } = this.graph
+    return [0, 0.15, 0.3, 0.45].every((t) => {
+      const back = depth + CAM_BACK * (1 - t), x = m.x - m.nx * back, z = m.z - m.nz * back
+      return (terrain.bank(x, z) ?? terrain.at(x, z)) * this.lift < m.y * this.lift + CAM_UP * (1 - t) - 8
+    })
+  }
+
+  /** Draws the world as seen from inside a tunnel, or from outside. `above` is the opacity of signs that stand above the tunnel. */
+  private draw(tunnel: Tunnel | null, d: Drive, cuts: Cut[], above: number): void {
+    const inside = !!tunnel
+    if (tunnel) this.cutGround(tunnel, d)
+    else this.ground.tunnel(null)
+    this.ground.entrances(cuts, !inside)
+    this.ground.view(inside, DARK)
+    this.entrances.group.visible = this.footbridges.group.visible = !inside
+    this.walls.view(inside)
+    this.sky.copy(inside ? DARK : SKY)
+    this.fog.color.copy(this.sky)
+    const portals = above < 1 && this.tunnel ? this.mouths(this.tunnel, d) : null
+    this.structures.view(inside, inside && portals ? (s) => openness(portals, s.x, s.z) > 0.5 : null)
+    const opacity = portals && ((s: { x: number; z: number }) => (openness(portals, s.x, s.z) > 0.5 ? 1 : Math.max(0, above)))
+    this.signs.filter(opacity)
+    this.noEntry.filter(opacity)
     this.renderer.render(this.scene, this.camera)
   }
 
-  /** Shows the ground beyond the tunnel mouths and returns the mouths in use. */
-  private cutGround(t: Tunnel, d: Drive): Mouth[] {
-    const far = (p: { x: number; z: number }) => Math.hypot(p.x - d.x, p.z - d.z)
+  /** The mouths of a tunnel that the car can look out of, nearest first. */
+  private mouths(t: Tunnel, d: Drive): Mouth[] {
+    const far = (p: Mouth) => Math.hypot(p.x - d.x, p.z - d.z)
     // A mouth of another branch can open towards the car. That view is inside our hill.
-    const portals = t.portals.filter((p) => openness([p], d.x, d.z) === 0).sort((a, b) => far(a) - far(b))
+    // The car also gets past the mouth beside its own before it is out itself, and that one has to stay.
+    return t.portals.filter((p) => openness([p], d.x, d.z) === 0 || far(p) < 40).sort((a, b) => far(a) - far(b))
+  }
+
+  /** Shows the ground beyond the tunnel mouths. */
+  private cutGround(t: Tunnel, d: Drive): void {
+    const far = (p: { x: number; z: number }) => Math.hypot(p.x - d.x, p.z - d.z)
     const tube: { x: number; z: number; at: [number, number, number, number] }[] = []
     for (const e of t.edges) {
       const n = Math.max(1, Math.round(e.len / 11))
@@ -208,8 +246,7 @@ export class World {
         if (far(p) < 190) tube.push({ x: p.x, z: p.z, at: [p.x, this.graph.heightOn(e, s, p.x, p.z) * this.lift, p.z, e.half + 9] })
       }
     }
-    this.ground.tunnel(portals, tube.sort((a, b) => far(a) - far(b)).map((p) => p.at))
-    return portals
+    this.ground.tunnel(this.mouths(t, d), tube.sort((a, b) => far(a) - far(b)).map((p) => p.at))
   }
 
   private resize(): void {

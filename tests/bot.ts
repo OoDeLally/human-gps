@@ -43,8 +43,11 @@ export function botTrips(shard: number, shards: number, total = 150) {
       const [x, z] = line.at(-1)!
       const e = g.near(x, z, 5).filter((o) => o.name === trip.street && o.len > 10)
         .map((o) => ({ o, p: g.project(o, x, z) })).filter(({ o, p }) => p.d < 4 && !(o.oneway && p.along > o.len / 2))[0]
+      // A route that already ends inside the street goes on the same way, not back out of it.
+      const inside = e && e.p.along > 2 && e.p.along < e.o.len - 2, before = line[Math.max(0, line.length - 3)]!
+      const on = e && (inside ? (x - before[0]) * e.p.tx + (z - before[1]) * e.p.tz > 0 : e.p.along < e.o.len / 2)
       if (e) for (let s = 2; s <= Math.min(20, e.o.len); s += 2) {
-        const p = g.pointAt(e.o, e.p.along < e.o.len / 2 ? e.p.along + s : e.p.along - s)
+        const p = g.pointAt(e.o, on ? e.p.along + s : e.p.along - s)
         line.push([p.x, p.z])
       }
     }

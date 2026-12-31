@@ -1,16 +1,31 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { prague } from '../src/cities/prague.ts'
+import { Border } from '../src/core/border.ts'
 import { Drive, wrapAngle } from '../src/core/drive.ts'
 import { ribs } from '../src/core/footbridges.ts'
 import type { CityData } from '../src/core/format.ts'
 import { cityProjection } from '../src/core/geo.ts'
 import { roadAt } from '../src/debug/teleport.ts'
+import { isUnder } from '../src/render/structures.ts'
+import { isFine } from '../src/render/tiles.ts'
 import { g } from './bot.ts'
 
 const ends: [number, number][] = []
 
 describe('Prague', () => {
+  it('keeps the shape of the ground when a sharper photo comes in', () => {
+    const proj = cityProjection(prague.bbox), seen = new Set<boolean>()
+    for (const e of g.edges) {
+      const p = g.pointAt(e, e.len / 2)
+      // The three sharpest photos. Bigger tiles are only used far from the car.
+      const fine = [18, 19, 20].map((z) => isFine(proj, g.terrain, z, ...proj.tileAt(z, p.x, p.z)))
+      expect(new Set(fine).size, `${e.name} at ${p.x.toFixed()},${p.z.toFixed()}`).toBe(1)
+      seen.add(fine[0]!)
+    }
+    expect(seen.size).toBe(2)
+  })
+
   it('has believable hills', () => {
     const river = g.edges.filter((e) => e.name === 'Smetanovo nábřeží')[0]!
     const hill = g.edges.filter((e) => e.name === 'Loretánské náměstí')[0]!
@@ -74,4 +89,64 @@ describe('Prague', () => {
     ends.push([d.x, d.z])
     if (ends.length === 2) expect(Math.hypot(ends[0]![0] - ends[1]![0], ends[0]![1] - ends[1]![1])).toBeGreaterThan(20)
   })
+})
+
+it('both directions of Hlávkův most lie at the same height', () => {
+  const a = g.edges.filter((e) => e.bridge && e.name === 'Hlávkův most' && e.twins.length)
+  expect(a.length).toBeGreaterThan(2)
+  let checked = 0
+  for (const e of a) for (let s = 1; s < e.len; s += 4) {
+    const m = g.middle(e, s)
+    if (!m?.other.bridge) continue
+    const p = g.pointAt(e, s), x = p.x - p.tz * m.offset, z = p.z + p.tx * m.offset
+    const q = g.project(m.other, x, z)
+    expect(Math.abs(g.heightOn(e, s, x, z) - g.heightOn(m.other, q.along, x, z))).toBeLessThan(0.1)
+    checked++
+  }
+  expect(checked).toBeGreaterThan(50)
+})
+
+it('keeps both halves of a bridge solid at its end, and opens it from below', () => {
+  const under = (id: string, on: string, x: number, z: number) => {
+    const bridges = g.edges.filter((e) => e.bridge && e.name === id && g.project(e, x, z).d < 20)
+    const road = g.near(x, z, 20).filter((e) => !e.bridge && e.name === on).sort((a, b) => g.project(a, x, z).d - g.project(b, x, z).d)[0]!
+    const p = g.project(road, x, z), y = g.heightOn(road, p.along, x, z)
+    expect(bridges.length).toBeGreaterThan(0)
+    return bridges.map((e) => isUnder(g, e, road, x, z, y))
+  }
+  expect(under('Hlávkův most', 'Wilsonova', 157.2, -2118.7)).not.toContain(true)
+  expect(under('Jiráskův most', 'Nábřežní', -1846, -29)).toContain(true)
+})
+
+it('has no dip in the street in front of a bridge', () => {
+  // The bank of the river used to pull this end down by 2 m.
+  const e = g.edges.find((o) => o.bridge && o.name === 'Hlávkův most' && g.project(o, 142.2, -2230.6).d < 10)!
+  const heights: number[] = []
+  for (let z = -2222; z >= -2260; z -= 2) {
+    const on = g.near(142, z, 15).filter((o) => o.name === e.name || !o.bridge).sort((a, b) => g.project(a, 142, z).d - g.project(b, 142, z).d)[0]!
+    heights.push(g.heightOn(on, g.project(on, 142, z).along, 142, z))
+  }
+  expect(Math.max(...heights) - Math.min(...heights)).toBeLessThan(0.8)
+  for (let i = 1; i < heights.length; i++) expect(Math.abs(heights[i]! - heights[i - 1]!)).toBeLessThan(0.25)
+})
+
+it('keeps a street above a tunnel road on its own ground', () => {
+  // Wilsonova runs along the way into Těšnovský tunel, 5 m further down.
+  const e = g.near(165.2, -2106.8, 10).find((o) => o.name === 'Wilsonova' && !o.bridge && g.project(o, 165.2, -2106.8).d < 5)!
+  const p = g.project(e, 165.2, -2106.8), y = g.heightOn(e, p.along, p.x, p.z)
+  expect(g.terrain.at(165.2, -2106.8)).toBeLessThan(y - 1)
+  expect(Math.abs(g.heightOn(e, p.along, 165.2, -2106.8) - y)).toBeLessThan(0.3)
+  for (let s = 46; s < 70; s += 2) expect(g.room(e, s, 1)).toBeLessThan(4.5)
+})
+
+it('draws no edge across the start of a bridge', () => {
+  const e = g.near(162.3, -2114.9, 10).find((o) => o.name === 'Wilsonova' && !o.bridge && g.project(o, 162.3, -2114.9).d < 5)!
+  const bridges = g.edges.filter((o) => o.bridge && o.name === 'Hlávkův most')
+  const border = new Border(g)
+  border.update(e, 162.3, -2114.9)
+  expect(border.lines.length).toBeGreaterThan(0)
+  for (const l of border.lines) for (const [x, , z] of l.points) for (const b of bridges) {
+    const p = g.project(b, x, z)
+    if (p.along > 2 && p.along < b.len - 2) expect(p.d).toBeGreaterThan(g.room(b, p.along, p.side) - 0.3)
+  }
 })

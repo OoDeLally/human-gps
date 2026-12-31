@@ -14,8 +14,8 @@ import { cityProjection, mercX, mercY } from '../src/core/geo.ts'
 import { FLAG, type CityData, type Footbridge, type PackedEdge, type Place, type RoadClass } from '../src/core/format.ts'
 import { beside, curveThrough, FOOT_HALF } from '../src/core/footbridges.ts'
 import { Graph, halfWidth } from '../src/core/graph.ts'
-import { measureKerbs, type Shape } from './measure-kerbs.ts'
-import { districtOf, parseSurvey, surveyFiles, type Surface } from './survey.ts'
+import { measureKerbs, stopAtCliffs, type Shape } from './measure-kerbs.ts'
+import { districtOf, parseBarriers, parseSurfaces, surveyFiles, type Surface } from './survey.ts'
 import { parkingOf, roadSides, type Parking } from './road-sides.ts'
 import { SPLIT, Terrain, type HeightMeta } from '../src/core/terrain.ts'
 import { cellsAround, sharpenMouths, tunnelMouths } from './tunnel-mouths.ts'
@@ -55,7 +55,7 @@ async function cached(file: string, load: () => Promise<Buffer>): Promise<Buffer
 }
 
 async function get(url: string, init?: RequestInit): Promise<Buffer> {
-  const res = await fetch(url, { ...init, signal: AbortSignal.timeout(120_000) })
+  const res = await fetch(url, { ...init, signal: AbortSignal.timeout(300_000) })
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   return Buffer.from(await res.arrayBuffer())
 }
@@ -282,12 +282,15 @@ const sides = roadSides(new Graph({ names, nodes, nodeHeights: noHeights, edges 
 const shapes: Shape[] = []
 if (city.survey) {
   const { region } = city.survey
-  const list = JSON.parse((await cached('survey.json', async () => Buffer.from(JSON.stringify(await surveyFiles(region))))).toString()) as string[]
-  const left = [...list]
+  const json = async <T>(file: string, load: () => Promise<T>) => JSON.parse((await cached(file, async () => Buffer.from(JSON.stringify(await load())))).toString()) as T
+  const left = [
+    ...(await json('survey.json', () => surveyFiles(region, 'OPL'))).map((url) => ({ url, file: 'survey', parse: parseSurfaces })),
+    ...(await json('barriers.json', () => surveyFiles(region, 'KR'))).map((url) => ({ url, file: 'barriers', parse: parseBarriers })),
+  ]
   await Promise.all([0, 1, 2].map(async () => {
-    for (let url = left.pop(); url; url = left.pop()) {
-      const from = url
-      const found = JSON.parse((await cached(`survey-${districtOf(from)}.json`, async () => Buffer.from(JSON.stringify(parseSurvey(await get(from)))))).toString()) as Surface[]
+    for (let next = left.pop(); next; next = left.pop()) {
+      const { url, file, parse } = next
+      const found: Surface[] = await json(`${file}-${districtOf(url)}.json`, async () => parse(await get(url)))
       for (const { kind, level, rings } of found) shapes.push({ kind, level, rings: rings.map((ring) => {
         const line = new Float64Array(ring.length)
         for (let i = 0; i < ring.length; i += 2) line.set(proj.fromLonLat(ring[i]!, ring[i + 1]!), i)
@@ -354,6 +357,8 @@ for (let pass = 0; pass < 3000; pass++) {
   for (const [n, [s, k]] of sum) { moved = Math.max(moved, Math.abs(nodeHeights[n]! - s / k)); nodeHeights[n] = s / k }
   if (moved < 0.01) break
 }
+
+console.log(`${stopAtCliffs(new Graph({ names, nodes, nodeHeights: nodeHeights.map(dm), edges, sides }, terrain, kerbLines.data), kerbLines)} kerbs moved back from a drop`)
 
 // ---------- places ----------
 const graph = new Graph({ names, nodes, nodeHeights: nodeHeights.map(dm), edges, sides }, terrain, kerbLines.data)

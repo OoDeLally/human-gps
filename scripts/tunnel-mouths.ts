@@ -1,5 +1,6 @@
 import type { Edge, Graph } from '../src/core/graph.ts'
 import { CAR_HALF } from '../src/core/outline.ts'
+import { bridgeEnds, cellsNear } from './bridge-ends.ts'
 import { SHARP_SIZE, SPLIT, Terrain, type HeightMeta } from '../src/core/terrain.ts'
 
 /** Ground this close to a tunnel mouth is sharp */
@@ -50,7 +51,7 @@ export function cellsAround(mouths: Mouth[], m: HeightMeta): [number, number][] 
 }
 
 /**
- * Adds sharp cells around the tunnel mouths. `sharp` gives the detailed height
+ * Adds sharp cells around the tunnel mouths, and where streets are raised to meet a bridge. `sharp` gives the detailed height
  * for a corner of the fine grid (column and row, `SPLIT` per normal cell), or
  * null where the source has a hole.
  */
@@ -84,6 +85,23 @@ export function sharpenMouths(g: Graph, grid: Int16Array, mouths: Mouth[], sharp
     banks.forEach((c, n) => put(cells.length + n, c, old))
     return new Terrain({ ...meta, sharp: cells.length, ...(banks.length && { banks: banks.length }) }, data)
   }
+
+  // Bridges first, so a tunnel next to one is cut into the raised ground.
+  const { spots, raise } = bridgeEnds(g, pack()), sharpened = new Set(cells.map(([i, j]) => j * meta.w + i))
+  const raised = new Map<number, number>()
+  const extra = cellsNear(spots, meta), checked = new Set<number>()
+  for (const [i, j] of extra) for (const k of corners(i, j)) {
+    if (checked.has(k)) continue
+    checked.add(k)
+    const { x, z } = place(k), h = raise(x, z)
+    if (h !== null && h > (heights.get(k) ?? coarse.at(x, z)) + 0.05) raised.set(k, h)
+  }
+  for (const [i, j] of extra) {
+    if (!corners(i, j).some((k) => raised.has(k))) continue
+    if (!sharpened.has(j * meta.w + i)) cells.push([i, j])
+    for (const k of corners(i, j)) if (!heights.has(k)) { const { x, z } = place(k); heights.set(k, coarse.at(x, z)) }
+  }
+  for (const [k, h] of raised) heights.set(k, h)
 
   // The map puts a mouth a few metres off, often on the slope above the tunnel.
   // Cut the road into that slope at the level it has further out.

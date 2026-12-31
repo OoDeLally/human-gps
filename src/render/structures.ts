@@ -2,15 +2,18 @@ import * as THREE from 'three'
 import { laneEdge, laneLines, type Edge, type Graph } from '../core/graph.ts'
 import { CAR_HALF } from '../core/outline.ts'
 import type { RoadColors } from './road-colors.ts'
-import { halo } from './halo.ts'
+import { belowMaterial, groundBelow } from './below.ts'
+import { halo, hole } from './halo.ts'
 import { REACH, type Border } from '../core/border.ts'
 import { TUNNEL_MARK, type Photo } from './tiles.ts'
 
 const RADIUS = 420
-/** Bridges and tunnels start see-through and get solid over this many metres, so they merge with the photo */
+/** Tunnel roads start see-through and get solid over this many metres, so they merge with the photo */
 export const MERGE = 8
 /** Shorter seen from inside a tunnel, so the road is solid at the mouth. The flat ground below ends soon after it. */
 const MERGE_INSIDE = 4
+/** Thickness of a bridge deck in metres */
+const SLAB = 1.2
 /** How far the filling below the tunnel road reaches in from the edge */
 const FILL = 6
 
@@ -60,9 +63,27 @@ export interface Deck {
 
 interface Structure extends Deck {
   solid: THREE.Mesh<THREE.BufferGeometry, THREE.MeshLambertMaterial>
-  opacity: number
+  /** Opacity of the part right in front of the car. The rest is always solid. */
+  least: { value: number }
   /** Which road colours it was built with */
   stamp: number
+}
+
+/** A deck can hide the car a bit before the car is below it */
+const NEAR_DECK = 3
+
+/** Whether a bridge can hide a car that is on another road. */
+export function isUnder(g: Graph, bridge: Edge, on: Edge, x: number, z: number, carY: number): boolean {
+  const p = g.project(bridge, x, z), over = g.heightOn(bridge, p.along, p.x, p.z) - carY
+  if (over > 2.5) return true
+  // Flat maps can give a bridge and the road below it the same height. If the
+  // car is below it and the two are not connected, it is that road. The two
+  // directions of a street count as one, or half a bridge would vanish at its end.
+  if (over <= -1 || on.bridge || p.along < 1 || p.along > bridge.len - 1) return false
+  if (p.d > g.room(bridge, p.along, p.side) + CAR_HALF + NEAR_DECK) return false
+  const nodes = (e: Edge) => [e, ...e.twins.map((id) => g.edges[id]!)].flatMap((o) => [o.a, o.b])
+  const own = nodes(on)
+  return !nodes(bridge).some((n) => own.includes(n))
 }
 
 /** Bridge decks, covered with the aerial photo beneath them, and tunnel tubes. */
@@ -78,8 +99,15 @@ export class Structures {
   private filled = ''
   private readonly colors: RoadColors
 
-  constructor(g: Graph, exaggeration: number, colors: RoadColors) {
+  /** Ground below bridges, once it is ready. It does not change when a bridge is built again. */
+  private readonly below = new Map<Edge, THREE.Mesh | null>()
+  /** Kept when a bridge is built again, or it would hide the car for a moment */
+  private readonly leasts = new Map<Edge, { value: number }>()
+  private readonly car: { value: THREE.Vector3 }
+
+  constructor(g: Graph, exaggeration: number, colors: RoadColors, car: { value: THREE.Vector3 }) {
     this.g = g
+    this.car = car
     this.colors = colors
     this.lift = exaggeration
     this.filling.frustumCulled = false
@@ -87,15 +115,30 @@ export class Structures {
     this.group.add(this.filling)
   }
 
-  update(x: number, z: number, carY: number, on: Edge, photos: Photo[]): void {
-    const show = new Set(this.g.near(x, z, RADIUS).filter((e) => e.bridge || (e.tunnel && on.tunnel)))
-    for (const [e, s] of this.live) if (!show.has(e) || (e.tunnel && s.stamp !== this.colors.stamp(e))) {
+  /** Tunnels are only seen from inside. From there, bridges are only seen where `open` says so. */
+  view(inside: boolean, open: ((s: { x: number; z: number }) => boolean) | null): void {
+    this.filling.visible = inside
+    for (const [e, s] of this.live) {
+      s.group.visible = e.tunnel ? inside : !open || open(this.g.pointAt(e, e.len / 2))
+      const below = this.below.get(e)
+      if (below) below.visible = s.group.visible
+    }
+  }
+
+  update(x: number, z: number, carY: number, on: Edge, photos: Photo[], tunnels: boolean): void {
+    const show = new Set(this.g.near(x, z, RADIUS).filter((e) => e.bridge || (e.tunnel && tunnels)))
+    for (const [e, s] of this.live) if (!show.has(e) || s.stamp !== this.colors.stamp(e)) {
       this.group.remove(s.group)
       for (const m of s.photos.values()) m.material.dispose()
       s.deck.dispose()
       s.solid.geometry.dispose()
       s.solid.material.dispose()
       this.live.delete(e)
+    }
+    for (const [e, m] of this.below) if (m && !show.has(e)) {
+      this.group.remove(m)
+      m.geometry.dispose()
+      this.below.delete(e)
     }
     for (const e of show) {
       let s = this.live.get(e)
@@ -104,33 +147,34 @@ export class Structures {
         this.live.set(e, s)
         this.group.add(s.group)
       }
-      if (e.bridge) paint(s, photos)
+      if (!e.bridge) continue
+      paint(s, photos, this.car, s.least)
+      this.cover(e)
 
-      // See through a deck that would hide the car.
-      const p = this.g.project(e, x, z)
-      const over = this.g.heightOn(e, p.along, p.x, p.z) - carY
-      // Flat maps can give a bridge and the road below it the same height. If the
-      // two are not connected, the car has to be underneath.
-      const apart = e.bridge && !on.bridge && ![e.a, e.b].some((n) => n === on.a || n === on.b)
-      const hides = (over > 2.5 && p.d < e.half + 60) || (apart && over > -1 && p.d < e.half + 25)
-      s.opacity += ((hides ? 0.16 : 1) - s.opacity) * 0.15
-      const opaque = s.opacity > 0.95
-      s.solid.material.opacity = s.opacity
-      s.solid.material.depthWrite = opaque
-      for (const m of s.photos.values()) {
-        m.material.uniforms.opacity!.value = s.opacity
-        m.material.depthWrite = opaque
-      }
+      // See through a deck above the car, but only where it hides the car.
+      s.least.value += ((isUnder(this.g, e, on, x, z, carY) ? 0.16 : 1) - s.least.value) * 0.15
     }
+  }
+
+  /** Hides the copy of a bridge that the photo shows on the ground. */
+  private cover(e: Edge): void {
+    if (this.below.has(e)) return
+    this.below.set(e, null)
+    void groundBelow(this.g, e, this.lift, this.colors).then((shape) => {
+      // The car can be far away by now.
+      if (!shape || !this.live.has(e) || this.below.get(e)) { shape?.dispose(); if (!this.live.has(e)) this.below.delete(e); return }
+      const mesh = new THREE.Mesh(shape, belowMaterial)
+      mesh.renderOrder = 0.5
+      this.below.set(e, mesh)
+      this.group.add(mesh)
+    })
   }
 
   /**
    * Fills the tunnel road up to its smooth edge. The pieces of road end at their
    * own plain edges, which leaves gaps where that edge was smoothed.
    */
-  fill(border: Border, inside: boolean): void {
-    this.filling.visible = inside
-    if (!inside) return
+  fill(border: Border): void {
     const near = new Set(border.lines.flatMap((l) => l.points.filter((_, i) => i % 8 === 0)).flatMap(([x, , z]) => this.g.near(x, z, 5).filter((e) => e.tunnel)))
     const key = `${border.version} ${[...near].map((e) => `${e.id}:${this.colors.stamp(e)}`).join()}`
     if (key === this.filled) return
@@ -158,6 +202,7 @@ export class Structures {
   }
 
   private build(e: Edge): Structure {
+    const stamp = this.colors.stamp(e)
     const deck = new Shape(), solid = new Shape()
     const surface = e.tunnel ? solid : deck
     const joined = (n: number) => this.g.byNode[n]!.length >= 3
@@ -166,7 +211,8 @@ export class Structures {
     for (let i = 0; i <= steps; i++) {
       const s = (i / steps) * e.len
       const p = this.g.pointAt(e, s)
-      const y = this.g.heightOn(e, s, p.x, p.z) * this.lift + 0.08
+      const heightAt = (o: number) => this.g.heightOn(e, s, p.x - p.tz * o, p.z + p.tx * o) * this.lift + 0.08
+      const y = heightAt(0)
       // The deck ends exactly where the car is stopped.
       const l = -this.g.room(e, s, -1) - CAR_HALF, r = this.g.room(e, s, 1) + CAR_HALF
       // Rails sink away at junctions to keep them open.
@@ -178,18 +224,29 @@ export class Structures {
       }
       const alpha = this.merge(e, s)
       const floor = e.tunnel ? this.colors.at(e, s) : TUBE
-      const [lOut, lUp] = railAt(l), [rOut, rUp] = railAt(r)
+      const [lOut, lUp] = railAt(l), [rOut, rUp] = railAt(r), yl = heightAt(l) - y, yr = heightAt(r) - y
       const at = (shape: Shape, o: number, h: number, c: Rgb) => shape.point(p.x - p.tz * o, y + h, p.z + p.tx * o, c, alpha)
       const now = [
-        at(surface, l, 0, floor), at(surface, r, 0, floor),
-        at(solid, l + lOut, lUp, RAIL), at(solid, l, 0, RAIL), at(solid, r, 0, RAIL), at(solid, r + rOut, rUp, RAIL),
+        at(surface, l, yl, floor), at(surface, r, yr, floor),
+        at(solid, l + lOut, yl + lUp, RAIL), at(solid, l, yl, RAIL), at(solid, r, yr, RAIL), at(solid, r + rOut, yr + rUp, RAIL),
       ]
+      if (e.bridge) {
+        const side = this.colors.side(e, s), low = -SLAB * this.lift
+        now.push(at(solid, l + lOut, yl + lUp, side), at(solid, l + lOut, yl + low, side), at(solid, r + rOut, yr + rUp, side), at(solid, r + rOut, yr + low, side), lOut ? 1 : 0, rOut ? 1 : 0)
+        // The two directions only lean from their centre lines on.
+        now.push(at(surface, 0, 0, floor))
+      }
       if (last) {
-        surface.quad(last[0]!, last[1]!, now[0]!, now[1]!)
+        if (e.bridge) {
+          surface.quad(last[0]!, last[12]!, now[0]!, now[12]!)
+          surface.quad(last[12]!, last[1]!, now[12]!, now[1]!)
+        } else surface.quad(last[0]!, last[1]!, now[0]!, now[1]!)
         // Tunnels have no rails, the glow of the road walls marks their edges.
         if (e.bridge) {
           solid.quad(last[2]!, last[3]!, now[2]!, now[3]!)
           solid.quad(last[4]!, last[5]!, now[4]!, now[5]!)
+          // The side of the deck, but not where it goes on as another road
+          for (const [k, edge] of [[6, 10], [8, 11]] as const) if (last[edge] && now[edge]) solid.quad(last[k]!, last[k + 1]!, now[k]!, now[k + 1]!)
         }
       }
       last = now
@@ -204,17 +261,29 @@ export class Structures {
     const mesh = new THREE.Mesh(solid.build(), new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true, polygonOffset: e.tunnel, polygonOffsetUnits: -400 }))
     // Marks the road on screen, for the photo above it.
     if (e.tunnel) Object.assign(mesh.material, { stencilWrite: true, stencilRef: TUNNEL_MARK, stencilZPass: THREE.ReplaceStencilOp })
+    const least = this.leasts.get(e) ?? { value: 1 }
+    this.leasts.set(e, least)
+    if (e.bridge) mesh.material.onBeforeCompile = (s) => {
+      s.uniforms.car = this.car
+      s.uniforms.least = least
+      s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 spot;').replace('#include <begin_vertex>', '#include <begin_vertex>\nspot = position;')
+      s.fragmentShader = s.fragmentShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 spot;\nuniform vec3 car;\nuniform float least;')
+        .replace('#include <opaque_fragment>', `${hole('spot', 'diffuseColor.a', 'least')}\n#include <opaque_fragment>`)
+    }
+    mesh.material.customProgramCacheKey = () => (e.bridge ? 'bridge' : 'tunnel')
     mesh.renderOrder = 1
     const group = new THREE.Group()
     group.add(mesh)
-    return { group, deck: deck.build(), solid: mesh, photos: new Map(), opacity: 1, stamp: e.tunnel ? this.colors.stamp(e) : 0 }
+    return { group, deck: deck.build(), solid: mesh, photos: new Map(), least, stamp }
   }
 
-  /** 0 where this piece meets a normal road, 1 further along. */
+  /** 0 where a tunnel meets a normal road, 1 further along. Bridges show the same photo as the ground, so they need no merging. */
   private merge(e: Edge, along: number): number {
-    const open = (n: number) => this.g.byNode[n]!.some((id) => { const o = this.g.edges[id]!; return e.tunnel ? !o.tunnel : !o.bridge && !o.tunnel })
-    const over = Math.min(e.tunnel ? MERGE_INSIDE : MERGE, e.len / 3)
-    const lead = (n: number) => (e.tunnel ? this.colors.lead(n).length : 0)
+    if (e.bridge) return 1
+    const open = (n: number) => this.g.byNode[n]!.some((id) => !this.g.edges[id]!.tunnel)
+    const over = Math.min(MERGE_INSIDE, e.len / 3)
+    const lead = (n: number) => this.colors.lead(n).length
     return Math.min(1, open(e.a) ? (along + lead(e.a)) / over : 1, open(e.b) ? (e.len - along + lead(e.b)) / over : 1)
   }
 
@@ -346,8 +415,8 @@ export class Structures {
   }
 }
 
-/** One copy of the deck per photo below it. Each copy only draws its own square. With `car`, it never hides the car. */
-export function paint(s: Deck, photos: Photo[], car?: { value: THREE.Vector3 }): void {
+/** One copy of the deck per photo below it. Each copy only draws its own square, and lets the car shine through. Bridges say with `least` how much. */
+export function paint(s: Deck, photos: Photo[], car: { value: THREE.Vector3 }, least?: { value: number }): void {
   const box = s.deck.boundingBox!
   const wanted = new Map(photos
     .filter((p) => p.x < box.max.x && p.x + p.size > box.min.x && p.z < box.max.z && p.z + p.size > box.min.z)
@@ -358,28 +427,27 @@ export function paint(s: Deck, photos: Photo[], car?: { value: THREE.Vector3 }):
     s.photos.delete(map)
   }
   for (const [map, p] of wanted) if (!s.photos.has(map)) {
-    const m = new THREE.Mesh(s.deck, photoMaterial(p, car))
-    m.renderOrder = car ? 2 : 1
+    const m = new THREE.Mesh(s.deck, photoMaterial(p, car, least))
+    m.renderOrder = least ? 1 : 2
     s.photos.set(map, m)
     s.group.add(m)
   }
 }
 
 /** Projects one photo straight down and draws nothing outside of it. */
-function photoMaterial(p: Photo, car?: { value: THREE.Vector3 }): THREE.ShaderMaterial {
+function photoMaterial(p: Photo, car: { value: THREE.Vector3 }, least?: { value: number }): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     transparent: true,
     side: THREE.DoubleSide,
     fog: true,
-    defines: car ? { HALO: '' } : {},
     uniforms: {
       ...THREE.UniformsUtils.clone(THREE.UniformsLib.fog),
       photo: { value: p.map },
       corner: { value: new THREE.Vector2(p.x, p.z) },
       size: { value: p.size },
-      opacity: { value: 1 },
       // After the spread, because every bridge has to follow the same car.
-      car: car ?? { value: new THREE.Vector3() },
+      car,
+      least: least ?? { value: 1 },
     },
     vertexShader: `
       #include <fog_pars_vertex>
@@ -401,7 +469,7 @@ function photoMaterial(p: Photo, car?: { value: THREE.Vector3 }): THREE.ShaderMa
       #include <common>
       #include <fog_pars_fragment>
       uniform sampler2D photo;
-      uniform float opacity;
+      uniform float least;
       varying vec2 at;
       varying float merge;
       varying vec3 spot;
@@ -409,10 +477,8 @@ function photoMaterial(p: Photo, car?: { value: THREE.Vector3 }): THREE.ShaderMa
       void main() {
         vec4 color = texture2D(photo, vec2(at.x, 1.0 - at.y));
         if (at.x < 0.0 || at.y < 0.0 || at.x >= 1.0 || at.y >= 1.0) discard;
-        gl_FragColor = vec4(color.rgb, opacity * merge);
-        #ifdef HALO
-        ${halo('spot', 'gl_FragColor.a')}
-        #endif
+        gl_FragColor = vec4(color.rgb, merge);
+        ${least ? hole('spot', 'gl_FragColor.a', 'least') : halo('spot', 'gl_FragColor.a')}
         #include <colorspace_fragment>
         #include <fog_fragment>
       }`,

@@ -10,6 +10,11 @@
 .debug-menu small { display: block; font-size: 15px; font-weight: 400; color: var(--muted); }
 .debug-badge { position: fixed; left: 24px; bottom: 132px; background: var(--plate); color: #fff; border-radius: 6px; padding: 4px 10px; font-weight: 600; }
 .debug-badge:empty { display: none; }
+/* Has to stay readable in a small or blurry screenshot. */
+.debug-info {
+  position: fixed; left: 50%; bottom: 40px; transform: translateX(-50%); pointer-events: none; width: max-content; max-width: calc(100vw - 16px);
+  background: #000; color: #fff; border-radius: 6px; padding: 6px 12px; font: 600 14px/1.4 ui-monospace, monospace; white-space: pre-wrap;
+}
 
 /* Not enough width for two columns */
 @media (max-width: 640px) {

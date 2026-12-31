@@ -88,8 +88,7 @@ export class Entrances {
   }
 
   /** Returns the cuts for the ground, closest first. */
-  update(x: number, z: number, inside: boolean): Cut[] {
-    this.group.visible = !inside
+  update(x: number, z: number): Cut[] {
     const far = (s: { x: number; z: number }) => Math.hypot(s.x - x, s.z - z)
     for (const s of this.sites) {
       const near = far(s) < RADIUS, now = this.live.get(s)
