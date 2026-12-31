@@ -63,14 +63,15 @@ async function load() {
     if (!r.ok) throw new Error(`${f}: HTTP ${r.status}`)
     return r
   }
-  const [data, bin] = await Promise.all([
+  const [data, bin, kerbs] = await Promise.all([
     get('city.json').then((r) => r.json() as Promise<CityData>),
     get('heights.bin').then((r) => r.arrayBuffer()),
+    get('kerbs.bin').then((r) => r.arrayBuffer()),
     document.fonts.load('600 66px "Barlow Semi Condensed"', 'Aěšč'),
   ])
-  const graph = new Graph(data, new Terrain(data.heights, new Int16Array(bin)))
+  const graph = new Graph(data, new Terrain(data.heights, new Int16Array(bin)), new Uint8Array(kerbs))
   const proj = cityProjection(city.bbox)
-  return { data, graph, proj, world: new World(canvas, city, graph, proj) }
+  return { data, graph, proj, world: new World(canvas, city, graph, proj, data.footbridges) }
 }
 
 load().then(run, (err: unknown) => {
@@ -115,7 +116,8 @@ function run({ data, graph, proj, world }: Awaited<ReturnType<typeof load>>) {
   )
   const credit = el('div', { className: 'credit' },
     'Photo and terrain ', el('a', { href: city.imagery.creditUrl, target: '_blank', rel: 'noopener', textContent: city.imagery.credit }),
-    ', roads ', el('a', { href: 'https://www.openstreetmap.org/copyright', target: '_blank', rel: 'noopener', textContent: 'OpenStreetMap contributors' }))
+    ', roads ', el('a', { href: 'https://www.openstreetmap.org/copyright', target: '_blank', rel: 'noopener', textContent: 'OpenStreetMap contributors' }),
+    ...(city.survey ? [', kerbs ', el('a', { href: city.survey.creditUrl, target: '_blank', rel: 'noopener', textContent: city.survey.credit })] : []))
   let result: HTMLElement | null = null
   ui.replaceChildren(menu, job, top, dash, toast, credit)
   show('menu')
@@ -269,25 +271,49 @@ function run({ data, graph, proj, world }: Awaited<ReturnType<typeof load>>) {
   // Vite removes this whole block, and the files it imports, from production builds.
   if (import.meta.env.DEV) {
     const pause = (on: boolean) => { paused = on; held.clear() }
-    void import('./debug/menu.ts').then(({ installDebugMenu }) => { debug = installDebugMenu(pause) })
-    void import('./debug/teleport.ts').then(({ installTeleport, roadAt }) => installTeleport({
-      pause,
-      here: () => {
-        const [lon, lat] = proj.toLonLat(drive.x, drive.z)
-        const round = (v: number, digits: number) => Number(v.toFixed(digits))
-        return { lat: round(lat, 6), lon: round(lon, 6), heading: Math.round((drive.heading * 180) / Math.PI + 360) % 360, alt: round(drive.y, 1) }
-      },
-      go: (l) => {
-        const [x, z] = proj.fromLonLat(l.lon, l.lat)
-        const road = roadAt(graph, x, z, l.alt)
-        if (!road) { console.warn(`No road near "${l.name}"`); return }
-        if (phase !== 'drive') begin(trip)
-        drive = new Drive(graph, { x, z, heading: (l.heading * Math.PI) / 180, edge: road.id })
-        still = hintLeft = 0
-        world.hint(null)
+    void Promise.all([import('./debug/menu.ts'), import('./debug/teleport.ts'), import('./debug/resume.ts')]).then(([{ installDebugMenu }, { roadAt }, { loadRide, saveRide }]) => {
+      debug = installDebugMenu({
+        pause,
+        here: () => {
+          const [lon, lat] = proj.toLonLat(drive.x, drive.z)
+          const round = (v: number, digits: number) => Number(v.toFixed(digits))
+          return { lat: round(lat, 6), lon: round(lon, 6), heading: Math.round((drive.heading * 180) / Math.PI + 360) % 360, alt: round(drive.y, 1) }
+        },
+        go: (l) => {
+          const [x, z] = proj.fromLonLat(l.lon, l.lat)
+          const road = roadAt(graph, x, z, l.alt)
+          if (!road) { console.warn(`No road near "${l.name}"`); return }
+          if (phase !== 'drive') begin(trip)
+          drive = new Drive(graph, { x, z, heading: (l.heading * Math.PI) / 180, edge: road.id })
+          still = hintLeft = 0
+          world.hint(null)
+          world.cut()
+        },
+      })
+      const stamp = `${city.id} ${data.builtFrom} ${data.edges.length}`
+      const ride = debug.resume ? loadRide(stamp) : null
+      if (ride && phase === 'menu') {
+        begin(ride.trip)
+        drive = new Drive(graph, ride.pose)
+        drive.driven = ride.driven
+        drive.busts = ride.busts
+        drive.trail.splice(0, Infinity, ...ride.trail)
+        ;({ seconds, hints, sinceHint } = ride)
         world.cut()
-      },
-    }))
+        // Browsers keep the sound off until a key is pressed.
+        addEventListener('keydown', () => sound.start(), { once: true })
+      }
+      addEventListener('pagehide', () => {
+        if (!debug?.resume || (phase !== 'drive' && phase !== 'police')) return saveRide(null)
+        // Otherwise the car would be back in the street it was just stopped in.
+        if (phase === 'police') drive.rewind()
+        saveRide({
+          city: stamp, trip, seconds, hints, sinceHint,
+          pose: { x: drive.x, z: drive.z, heading: drive.heading, edge: drive.edge.id },
+          driven: drive.driven, busts: drive.busts, trail: [...drive.trail],
+        })
+      })
+    })
     Object.assign(window, { game: { sound, graph, data, world, begin, get drive() { return drive }, get trip() { return trip }, get phase() { return phase } } })
   }
 }

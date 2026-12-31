@@ -1,7 +1,8 @@
 /**
  * Turns public data into the static files one city needs:
  *   public/cities/<id>/city.json    road graph and places (OpenStreetMap, ODbL)
- *   public/cities/<id>/heights.bin  terrain grid (Int16, decimetres)
+ *   public/cities/<id>/kerbs.bin    distance to the kerbs along every road (Uint8, decimetres)
+ *   public/cities/<id>/heights.bin  terrain grid, sharper around tunnel mouths (Int16, decimetres)
  *
  * Usage: npm run city -- prague [--refresh]
  */
@@ -10,9 +11,14 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { fromArrayBuffer } from 'geotiff'
 import { cities } from '../src/cities/index.ts'
 import { cityProjection, mercX, mercY } from '../src/core/geo.ts'
-import { FLAG, type CityData, type PackedEdge, type Place, type RoadClass } from '../src/core/format.ts'
-import { Graph } from '../src/core/graph.ts'
-import { Terrain, type HeightMeta } from '../src/core/terrain.ts'
+import { FLAG, type CityData, type Footbridge, type PackedEdge, type Place, type RoadClass } from '../src/core/format.ts'
+import { beside, curveThrough, FOOT_HALF } from '../src/core/footbridges.ts'
+import { Graph, halfWidth } from '../src/core/graph.ts'
+import { measureKerbs, type Shape } from './measure-kerbs.ts'
+import { districtOf, parseSurvey, surveyFiles, type Surface } from './survey.ts'
+import { parkingOf, roadSides, type Parking } from './road-sides.ts'
+import { SPLIT, Terrain, type HeightMeta } from '../src/core/terrain.ts'
+import { cellsAround, sharpenMouths, tunnelMouths } from './tunnel-mouths.ts'
 
 const args = process.argv.slice(2)
 const refresh = args.includes('--refresh')
@@ -74,9 +80,20 @@ async function overpass(query: string): Promise<Buffer> {
   if (json.remark || !json.elements.length) throw new Error(`Overpass: ${json.remark ?? 'no elements'}`)
   return data
 }
+/** Elevation as a TIFF. The extent is in Web Mercator: west, south, east, north. */
+async function dem(ext: readonly number[], width: number, height: number): Promise<Buffer> {
+  const q = new URLSearchParams({
+    bbox: ext.join(','), bboxSR: '3857', imageSR: '3857', size: `${width},${height}`,
+    format: 'tiff', pixelType: 'F32', interpolation: 'RSP_BilinearInterpolation', compression: 'None', f: 'json',
+  })
+  const meta = JSON.parse((await get(`${city!.elevation.exportUrl}?${q}`)).toString()) as { href?: string }
+  if (!meta.href) throw new Error(`Elevation export failed: ${JSON.stringify(meta).slice(0, 200)}`)
+  return get(meta.href)
+}
+const readTiff = async (b: Buffer) => (await fromArrayBuffer(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer)).getImage()
 const parse = (b: Buffer) => JSON.parse(b.toString()) as { osm3s: { timestamp_osm_base: string }; elements: OsmElement[] }
 
-const [roadsBuf, placesBuf, demBuf] = await Promise.all([
+const [roadsBuf, placesBuf, demBuf, pavementsBuf] = await Promise.all([
   cached('roads.json', () => overpass(
     `way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street)(_link)?$"](${wide.join(',')});out body;>;out skel qt;`,
   )),
@@ -90,24 +107,20 @@ const [roadsBuf, placesBuf, demBuf] = await Promise.all([
     nwr["shop"="mall"]["wikipedia"]["name"](${bbox});
     nwr["man_made"="tower"]["wikipedia"]["name"](${bbox});
   );out tags center;`)),
-  cached('dem.tif', async () => {
+  cached('dem.tif', () => {
     const [s, w, n, e] = wide
     const pad = 900
     const ext = [mercX(w) - pad, mercY(s) - pad, mercX(e) + pad, mercY(n) + pad] as const
     const px = 12.5
-    const q = new URLSearchParams({
-      bbox: ext.join(','), bboxSR: '3857', imageSR: '3857',
-      size: `${Math.round((ext[2] - ext[0]) / px)},${Math.round((ext[3] - ext[1]) / px)}`,
-      format: 'tiff', pixelType: 'F32', interpolation: 'RSP_BilinearInterpolation', compression: 'None', f: 'json',
-    })
-    const meta = JSON.parse((await get(`${city.elevation.exportUrl}?${q}`)).toString()) as { href?: string }
-    if (!meta.href) throw new Error(`Elevation export failed: ${JSON.stringify(meta).slice(0, 200)}`)
-    return get(meta.href)
+    return dem(ext, Math.round((ext[2] - ext[0]) / px), Math.round((ext[3] - ext[1]) / px))
   }),
+  cached('pavements.json', () => overpass(
+    `(way["footway"~"^(sidewalk|crossing)$"](${wide.join(',')});node["barrier"="kerb"](${wide.join(',')}););out tags geom qt;`,
+  )),
 ])
 
 // ---------- terrain ----------
-const tiff = await (await fromArrayBuffer(demBuf.buffer.slice(demBuf.byteOffset, demBuf.byteOffset + demBuf.byteLength) as ArrayBuffer)).getImage()
+const tiff = await readTiff(demBuf)
 const [west, , , north] = tiff.getBoundingBox() as [number, number, number, number]
 const [rx, ry] = tiff.getResolution() as [number, number]
 const gw = tiff.getWidth(), gh = tiff.getHeight()
@@ -132,7 +145,7 @@ for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) {
   else holes++
 }
 if (holes > gw * gh * 0.02) throw new Error(`Terrain has ${holes} missing cells`)
-const terrain = new Terrain(heights, grid)
+const coarse = new Terrain(heights, grid)
 
 // ---------- roads ----------
 const roads = parse(roadsBuf)
@@ -151,7 +164,7 @@ const ways = roads.elements.filter((e) => {
 const uses = new Map<number, number>()
 for (const w of ways) w.nodes!.forEach((n, i, all) => uses.set(n, (uses.get(n) ?? 0) + (i === 0 || i === all.length - 1 ? 2 : 1)))
 
-interface RawEdge { a: number; b: number; inner: number[]; name: string | null; cls: RoadClass; flags: number; half: number; kmh: number }
+interface RawEdge { a: number; b: number; inner: number[]; name: string | null; cls: RoadClass; flags: number; half: number; kmh: number; parking: Parking }
 // Limits missing on one piece of a street are taken from the rest of that street.
 const DEFAULT_KMH = 50
 const signed = (t: Record<string, string>) => {
@@ -179,16 +192,17 @@ for (const w of ways) {
     || (t.oneway !== 'no' && (round || kind === 'motorway'))
   const cls = CLASS[kind] ?? 4
   const lanes = Number.parseInt(t.lanes ?? '', 10) || (oneway ? (cls <= 1 ? 2 : 1) : 2)
-  const half = Math.min(12, Math.max(4.5, (lanes * 3.3) / 2 + 2.2))
+  const half = halfWidth(lanes)
   const kmh = signed(t) ?? (kind === 'living_street' ? 20 : usual(t.name) ?? DEFAULT_KMH)
   const bridge = !!t.bridge && t.bridge !== 'no'
   const tunnel = !!t.tunnel && t.tunnel !== 'no' && t.tunnel !== 'building_passage'
   const flags = (oneway ? FLAG.oneway : 0) | (tunnel ? FLAG.tunnel : 0) | (bridge ? FLAG.bridge : 0)
+  const parked = parkingOf(t), parking: Parking = reversed ? [parked[1], parked[0]] : parked
   const nodes = reversed ? [...w.nodes!].reverse() : w.nodes!
   let from = 0
   for (let i = 1; i < nodes.length; i++) {
     if (uses.get(nodes[i]!)! < 2) continue
-    rawEdges.push({ a: nodes[from]!, b: nodes[i]!, inner: nodes.slice(from + 1, i), name: t.name?.replace(/\u00a0/g, ' ') ?? null, cls, flags, half, kmh })
+    rawEdges.push({ a: nodes[from]!, b: nodes[i]!, inner: nodes.slice(from + 1, i), name: t.name?.replace(/\u00a0/g, ' ') ?? null, cls, flags, half, kmh, parking })
     from = i
   }
 }
@@ -255,6 +269,65 @@ const edges: PackedEdge[] = kept.map((e) => {
   return [nodeOf(e.a), nodeOf(e.b), name, e.cls, e.flags, dm(e.half), e.kmh, ...e.inner.flatMap((n) => pos.get(n)!.map(dm))]
 })
 
+// ---------- both sides of the road ----------
+const walks: [number, number][][] = [], kerbs: [number, number][] = []
+for (const e of (parse(pavementsBuf).elements as (OsmElement & { geometry?: { lat: number; lon: number }[] })[])) {
+  if (e.type === 'node') kerbs.push(proj.fromLonLat(e.lon!, e.lat!))
+  else if (e.tags!.footway === 'sidewalk') walks.push(e.geometry!.map((p) => proj.fromLonLat(p.lon, p.lat)))
+}
+const noHeights = new Array<number>(nodes.length / 2).fill(0)
+const sides = roadSides(new Graph({ names, nodes, nodeHeights: noHeights, edges }, coarse), { walks, kerbs }, kept.map((e) => e.parking))
+
+// ---------- real kerbs ----------
+const shapes: Shape[] = []
+if (city.survey) {
+  const { region } = city.survey
+  const list = JSON.parse((await cached('survey.json', async () => Buffer.from(JSON.stringify(await surveyFiles(region))))).toString()) as string[]
+  const left = [...list]
+  await Promise.all([0, 1, 2].map(async () => {
+    for (let url = left.pop(); url; url = left.pop()) {
+      const from = url
+      const found = JSON.parse((await cached(`survey-${districtOf(from)}.json`, async () => Buffer.from(JSON.stringify(parseSurvey(await get(from)))))).toString()) as Surface[]
+      for (const { kind, level, rings } of found) shapes.push({ kind, level, rings: rings.map((ring) => {
+        const line = new Float64Array(ring.length)
+        for (let i = 0; i < ring.length; i += 2) line.set(proj.fromLonLat(ring[i]!, ring[i + 1]!), i)
+        return line
+      }) })
+    }
+  }))
+}
+const kerbLines = measureKerbs(new Graph({ names, nodes, nodeHeights: noHeights, edges, sides }, coarse), shapes)
+
+// ---------- tunnel mouths ----------
+// The grid smears the wall above a tunnel over the road in front of it, so the
+// road seems to climb before it goes in. Load that ground again, much sharper.
+const flat = new Graph({ names, nodes, nodeHeights: noHeights, edges, sides }, coarse, kerbLines.data)
+const mouths = tunnelMouths(flat)
+const BLOCK = 32
+const BLOCK_PX = BLOCK * SPLIT
+const blocks = new Map<string, Float32Array>()
+{
+  const keys = [...new Set(cellsAround(mouths, heights).flatMap(([i, j]) =>
+    // The far corners of a cell can belong to the next block.
+    [[i, j], [i + 1, j], [i, j + 1], [i + 1, j + 1]].map(([a, b]) => `${Math.floor(a! / BLOCK)}-${Math.floor(b! / BLOCK)}`)))]
+  const load = async (key: string) => {
+    const [bi, bj] = key.split('-').map(Number) as [number, number]
+    const px = rx / SPLIT, py = -ry / SPLIT
+    // Pixel centres sit exactly on the corners of the fine grid.
+    const w = west + rx / 2 + bi * BLOCK_PX * px - px / 2, n = north + ry / 2 - bj * BLOCK_PX * py + py / 2
+    const image = await readTiff(await cached(`mouth-${key}.tif`, () => dem([w, n - BLOCK_PX * py, w + BLOCK_PX * px, n], BLOCK_PX, BLOCK_PX)))
+    if (image.getWidth() !== BLOCK_PX || image.getHeight() !== BLOCK_PX) throw new Error(`mouth-${key}.tif has the wrong size`)
+    blocks.set(key, (await image.readRasters())[0] as Float32Array)
+  }
+  // A few at a time, to be nice to the server
+  await Promise.all([0, 1, 2, 3].map(async () => { for (let k = keys.pop(); k; k = keys.pop()) await load(k) }))
+}
+const terrain = sharpenMouths(flat, grid, mouths, (gi, gj) => {
+  const block = blocks.get(`${Math.floor(gi / BLOCK_PX)}-${Math.floor(gj / BLOCK_PX)}`)
+  const v = block?.[(gj % BLOCK_PX) * BLOCK_PX + (gi % BLOCK_PX)]
+  return valid(v) ? v : null
+})
+
 // ---------- road heights ----------
 // Nodes on the ground take the terrain height. Nodes in the middle of a bridge
 // or tunnel are relaxed until each structure runs smoothly between its ends.
@@ -263,7 +336,7 @@ const nodeHeights = Array.from({ length: count }, (_, i) => terrain.at(nodes[i *
 const grounded = new Uint8Array(count)
 const spans: [number, number, number][] = []
 {
-  const g = new Graph({ names, nodes, nodeHeights: nodeHeights.map(dm), edges }, terrain)
+  const g = new Graph({ names, nodes, nodeHeights: nodeHeights.map(dm), edges, sides }, terrain, kerbLines.data)
   for (const e of g.edges) {
     if (e.bridge || e.tunnel) spans.push([e.a, e.b, 1 / Math.max(1, e.len)])
     else grounded[e.a] = grounded[e.b] = 1
@@ -283,7 +356,7 @@ for (let pass = 0; pass < 3000; pass++) {
 }
 
 // ---------- places ----------
-const graph = new Graph({ names, nodes, nodeHeights: nodeHeights.map(dm), edges }, terrain)
+const graph = new Graph({ names, nodes, nodeHeights: nodeHeights.map(dm), edges, sides }, terrain, kerbLines.data)
 const places = new Map<string, Place>()
 const famous = new Set(city.famous.map((n) => n.toLowerCase()))
 let tooFar = 0
@@ -310,11 +383,45 @@ for (const e of parse(placesBuf).elements) {
   places.set(name, { id: `${e.type[0]}${e.id}`, name, kind, level, edge: spot.edge, along: spot.along })
 }
 
+// ---------- footbridges ----------
+// The ground model has no bridges, but it knows both ends. The deck runs straight between them.
+const footbridges: Footbridge[] = []
+if (city.footbridges.length) {
+  const ids = city.footbridges.map((f) => f.way)
+  const found = JSON.parse((await cached(`footbridges-${ids.join('-').slice(0, 80)}.json`, () => overpass(`way(id:${ids.join(',')});out geom;`))).toString()) as
+    { elements: { id: number; geometry: { lat: number; lon: number }[] }[] }
+  for (const f of city.footbridges) {
+    const way = found.elements.find((e) => e.id === f.way)
+    if (!way) throw new Error(`Footbridge ${f.way} is not on the map any more`)
+    const line = way.geometry.map((p) => proj.fromLonLat(p.lon, p.lat))
+    const len = line.slice(1).reduce((s, p, i) => s + Math.hypot(p[0] - line[i]![0], p[1] - line[i]![1]), 0)
+    const side = (o: number): [number, number][] => { let s = 0; return line.map((p, i) => [s += i ? Math.hypot(p[0] - line[i - 1]![0], p[1] - line[i - 1]![1]) : 0, o]) }
+    const n = Math.ceil(len / 1.5)
+    const [left, right] = [f.left ?? side(-FOOT_HALF), f.right ?? side(FOOT_HALF)].map((s) => curveThrough(beside(line, s), n).flatMap((p) => p.map(dm)))
+
+    const lons = way.geometry.map((p) => mercX(p.lon)), lats = way.geometry.map((p) => mercY(p.lat)), pad = 20
+    const ext = [Math.min(...lons) - pad, Math.min(...lats) - pad, Math.max(...lons) + pad, Math.max(...lats) + pad] as const
+    const image = await readTiff(await cached(`footbridge-${f.way}.tif`, () => dem(ext, Math.round(ext[2] - ext[0]), Math.round(ext[3] - ext[1]))))
+    const pixels = (await image.readRasters())[0] as Float32Array, [w0, , , n0] = image.getBoundingBox() as [number, number, number, number]
+    const [sx, sy] = image.getResolution() as [number, number]
+    const ground = (s: number) => {
+      const [x, z] = beside(line, [[s, 0]])[0]!, [ox, oz] = proj.fromMerc(w0, n0)
+      const i = Math.floor((x - ox) / (sx * proj.k)), j = Math.floor((z - oz) / (-sy * proj.k)), v = pixels[j * image.getWidth() + i]
+      if (!valid(v)) throw new Error(`Footbridge ${f.way} has no ground at its ends`)
+      return v
+    }
+    // Just past the ends, because the map can put them on the slope.
+    const top = (from: number) => Math.max(...[1, 2, 3, 4].map((d) => ground(from ? len + d : -d)))
+    footbridges.push({ left: left!, right: right!, ends: [dm(top(0)), dm(top(1))] })
+  }
+}
+
 const data: CityData = {
-  builtFrom: roads.osm3s.timestamp_osm_base, heights, names, nodes, nodeHeights: nodeHeights.map(dm), edges, places: [...places.values()],
+  builtFrom: roads.osm3s.timestamp_osm_base, heights: terrain.meta, names, nodes, nodeHeights: nodeHeights.map(dm), edges, sides, places: [...places.values()], footbridges,
 }
 await writeFile(`${out}/city.json`, JSON.stringify(data))
-await writeFile(`${out}/heights.bin`, new Uint8Array(grid.buffer))
+await writeFile(`${out}/heights.bin`, terrain.bytes())
+await writeFile(`${out}/kerbs.bin`, kerbLines.data)
 
 const km = graph.edges.reduce((s, e) => s + e.len, 0) / 1000
 console.log(`${city.name}: ${edges.length} road pieces, ${km.toFixed(0)} km, ${names.length} street names`)
@@ -324,4 +431,6 @@ console.log(`${data.places.filter((p) => p.level === 'easy').length} easy and ${
 console.log(`famous names not found: ${city.famous.filter((n) => !seenFamous.has(n.toLowerCase())).join(', ') || 'none'}`)
 let hMin = Infinity, hMax = -Infinity
 for (const v of grid) { if (v < hMin) hMin = v; if (v > hMax) hMax = v }
+console.log(`${mouths.length} tunnel mouths, ${terrain.meta.sharp} sharp cells, ${terrain.meta.banks ?? 0} with a bank above the road`)
+console.log(`${footbridges.length} footbridges, decks at ${footbridges.map((f) => f.ends.map((h) => h / 10).join(' to ')).join(', ')} m`)
 console.log(`terrain ${gw}x${gh}, ${hMin / 10} to ${hMax / 10} m`)

@@ -1,3 +1,4 @@
+import { Border, MOST_IN } from './border.ts'
 import type { Edge, Graph, Projected } from './graph.ts'
 
 export interface Controls {
@@ -26,6 +27,10 @@ export type DriveEvent = 'none' | 'busted'
 export const WORLD_SPEED = 2
 
 const GRAVITY = 9.81
+/** Metres between the axles of the model in render/car.ts */
+const WHEELBASE = 3.55
+/** Front wheels at full lock, in radians. Gives a turning circle of about 11 m. */
+const FULL_LOCK = 0.6
 const REACH = 55
 const WRONG_WAY_LIMIT = 14
 /** After a police stop you go back at least this far before the bad turn. */
@@ -54,10 +59,14 @@ export class Drive {
   busts = 0
   /** Switched off by the debug menu to allow driving the wrong way */
   policed = true
+  /** Where the front wheels point relative to the car, in radians. Positive is right. */
+  wheelAngle = 0
   /** Rear tyres are sliding */
   skidding = false
   /** Speed lost in the last hit against the edge, m/s. The listener resets it. */
   bump = 0
+  /** The edge of the road, which stops the car */
+  readonly border: Border
   /** Every few metres, for the results map */
   readonly trail: number[] = []
 
@@ -72,6 +81,7 @@ export class Drive {
 
   constructor(g: Graph, start: Pose) {
     this.g = g
+    this.border = new Border(g)
     this.edge = g.edges[start.edge]!
     this.place(start)
     this.trail.push(this.x, this.z)
@@ -93,11 +103,13 @@ export class Drive {
   step(dt: number, c: Controls): DriveEvent {
     this.accelerate(dt, c)
 
-    // Tight at walking pace, wide at speed.
     const v = Math.abs(this.speed)
     const locked = c.handbrake && v > 5
-    const turn = c.steer * Math.min(1, v / 2.5) * (2.9 / (1 + v / 24)) * (locked ? 1.7 : 1) * Math.sign(this.speed || 1)
-    this.heading = wrapAngle(this.heading + turn * dt)
+    // Full lock at walking pace. At speed the driver turns the wheel less.
+    const sharpest = Math.min(Math.tan(FULL_LOCK), (WHEELBASE * 2.9) / (1 + v / 24) / Math.max(0.1, v * WORLD_SPEED))
+    this.wheelAngle = c.steer * Math.atan(sharpest)
+    // The rear wheels cannot move sideways, so the middle of the car drifts towards the turn.
+    const drift = Math.atan(Math.tan(this.wheelAngle) / 2)
 
     // With grip the car goes where it points. Locked rear wheels let it slide on.
     const slide = wrapAngle(this.heading - this.course)
@@ -107,25 +119,46 @@ export class Drive {
     if (this.skidding) this.speed -= this.speed * Math.min(1, Math.abs(Math.sin(slide)) * 1.2 * dt)
 
     const ox = this.x, oz = this.z
-    this.x += Math.sin(this.course) * this.speed * WORLD_SPEED * dt
-    this.z -= Math.cos(this.course) * this.speed * WORLD_SPEED * dt
+    const step = this.speed * WORLD_SPEED * dt
+    this.x += Math.sin(this.course + drift) * step
+    this.z -= Math.cos(this.course + drift) * step
 
-    const hits = this.g.reachable(this.edge, this.x, this.z, REACH)
+    const near = this.g.reachable(this.edge, this.x, this.z, REACH)
       .map((e): Hit => ({ e, p: this.g.project(e, this.x, this.z) }))
-      .filter((h) => h.e === this.edge || Math.abs(this.g.heightOn(h.e, h.p.along, h.p.x, h.p.z) - this.y) < 5)
-    const inside = hits.filter((h) => h.p.d <= this.g.room(h.e, h.p.along, h.p.side))
+      .filter((h) => h.e === this.edge || this.throughMouth(h.e) || this.level(h))
+    const open = near.filter((h) => !this.g.pastMouth(h.e, h.p, this.x, this.z))
+    const hits = open.length ? open : near
+    // Smoothing never moves the edge further in than this, so most of the time it doesn't matter.
+    const clear = hits.some((h) => h.p.d <= this.g.reach(h.e, h.p, this.x, this.z) - MOST_IN)
+    if (!clear) this.border.update(this.edge, this.x, this.z)
+    const slack = clear ? 0 : this.border.slack(this.x, this.z)
+    const inside = hits.filter((h) => h.p.d <= this.g.reach(h.e, h.p, this.x, this.z) + slack)
     const hit = inside.length
       ? inside.reduce((a, b) => (this.cost(b) < this.cost(a) ? b : a))
-      : hits.reduce((a, b) => (b.p.d - this.g.room(b.e, b.p.along, b.p.side) < a.p.d - this.g.room(a.e, a.p.along, a.p.side) ? b : a))
+      : hits.reduce((a, b) => (b.p.d - this.g.reach(b.e, b.p, this.x, this.z) < a.p.d - this.g.reach(a.e, a.p, this.x, this.z) ? b : a))
     if (inside.length) this.touching = false
-    else this.scrape(hit, dt)
+    else this.scrape(hits, hit, slack, dt)
     this.settle(hit)
 
     const moved = Math.hypot(this.x - ox, this.z - oz)
     this.driven += moved
+    // Only rolling turns the car. Pushing against a wall does not.
+    const rolled = Math.min(moved, Math.abs(step)) * Math.sign(step)
+    this.heading = wrapAngle(this.heading + ((rolled * Math.cos(drift) * Math.tan(this.wheelAngle)) / WHEELBASE) * (locked ? 1.7 : 1))
     const n = this.trail.length
     if (Math.hypot(this.x - this.trail[n - 2]!, this.z - this.trail[n - 1]!) > 6) this.trail.push(this.x, this.z)
     return this.police(inside, moved)
+  }
+
+  /** In or out of a tunnel. The ground beside a mouth can be metres higher, but this is still the way on. */
+  private throughMouth(e: Edge): boolean {
+    const o = this.edge
+    return e.tunnel !== o.tunnel && (e.a === o.a || e.a === o.b || e.b === o.a || e.b === o.b)
+  }
+
+  /** Close enough in height to roll onto. */
+  private level({ e, p }: Hit): boolean {
+    return Math.abs(this.g.heightOn(e, p.along, p.x, p.z) - this.y) < 5
   }
 
   private place(p: Pose): void {
@@ -134,7 +167,7 @@ export class Drive {
     this.heading = p.heading
     this.course = p.heading
     this.speed = 0
-    this.wrong = 0
+    this.wrong = this.wheelAngle = 0
     this.skidding = this.touching = false
     this.settled = 0
     this.edge = this.g.edges[p.edge]!
@@ -187,11 +220,31 @@ export class Drive {
   }
 
   /** Holds the car at the edge of the road. Steering away is up to the driver. */
-  private scrape({ e, p }: Hit, dt: number): void {
-    const room = this.g.room(e, p.along, p.side)
-    const nx = (this.x - p.x) / (p.d || 1), nz = (this.z - p.z) / (p.d || 1)
-    this.x = p.x + nx * room
-    this.z = p.z + nz * room
+  private scrape(hits: Hit[], { e, p }: Hit, slack: number, dt: number): void {
+    // How far a spot is outside of all roads here
+    const over = (x: number, z: number) => Math.min(...hits.map((h) => {
+      const q = this.g.project(h.e, x, z)
+      return q.d - this.g.reach(h.e, q, x, z)
+    })) - slack
+    // Back at a right angle to the kerb, which can run at any angle to the road. So the car slides along it.
+    let nx = (this.x - p.x) / (p.d || 1), nz = (this.z - p.z) / (p.d || 1), x = this.x, z = this.z, out = over(x, z)
+    for (let i = 0; i < 4 && out > 0.01; i++) {
+      const gx = (over(x + 0.2, z) - over(x - 0.2, z)) / 0.4, gz = (over(x, z + 0.2) - over(x, z - 0.2)) / 0.4, steep = Math.hypot(gx, gz)
+      if (steep < 0.2) break
+      if (i === 0) { nx = gx / steep; nz = gz / steep }
+      x -= (gx / steep) * (out / Math.max(1, steep))
+      z -= (gz / steep) * (out / Math.max(1, steep))
+      out = over(x, z)
+    }
+    if (out > 0.1) {
+      const room = this.g.reach(e, p, this.x, this.z) + slack
+      nx = (this.x - p.x) / (p.d || 1)
+      nz = (this.z - p.z) / (p.d || 1)
+      x = p.x + nx * room
+      z = p.z + nz * room
+    }
+    this.x = x
+    this.z = z
     const dir = this.speed < 0 ? -1 : 1
     const into = Math.max(0, (Math.sin(this.course) * nx - Math.cos(this.course) * nz) * dir)
     const before = Math.abs(this.speed)
@@ -218,7 +271,8 @@ export class Drive {
   }
 
   private police(inside: Hit[], moved: number): DriveEvent {
-    const against = this.edge.oneway && this.alignment(this.g.project(this.edge, this.x, this.z)) < -0.5
+    // Either lane is fine where both directions form one street.
+    const against = this.edge.oneway && !this.edge.twins.length && this.alignment(this.g.project(this.edge, this.x, this.z)) < -0.5
     const excused = inside.some((h) => Math.abs(this.alignment(h.p)) > 0.5 && this.isLegal(h))
     if (against && !excused) {
       if (!this.policed) { this.wrong = 0; return 'none' }

@@ -1,0 +1,155 @@
+import type { Edge, Graph } from './graph.ts'
+import { CAR_HALF, roadOutline } from './outline.ts'
+import { smoothCurve } from './smooth.ts'
+
+export const REACH = 80
+const REBUILD_AFTER = 12
+/** Bends in the edge shorter than this are noise in the map, in metres */
+const WAVE = 32
+/** The smooth edge stays this close to the mapped one, so corners and islands keep their place */
+export const MOST_IN = 1
+const MOST_OUT = 2
+/** The line is compared over this distance on both sides to find corners, so a short step is none */
+const CORNER = 9
+const HOLD = 300
+/** Measured kerbs count this much more than guessed ones, so only bends below 8 m go */
+const MEASURED = 250
+/** Loops around less than this are islands, and stay as they are */
+const ISLAND = 30
+
+/** One continuous line, about one point per metre */
+export interface Line {
+  closed: boolean
+  /** x, height, z */
+  points: [number, number, number][]
+  /** x, z pointing away from the road */
+  outward: [number, number][]
+  /** Where each point was before smoothing, and how far the line now is outside the plain width of the road */
+  from: [number, number][]
+  moved: number[]
+}
+
+/**
+ * The smooth edge of the road around the car. Widths in the map change in steps
+ * and every road has its own, so the plain outline wobbles. This one is what is
+ * drawn, and also what stops the car.
+ */
+export class Border {
+  lines: Line[] = []
+  /** Goes up whenever `lines` changes */
+  version = 0
+  private readonly g: Graph
+  private at = { x: Infinity, z: Infinity, edge: -1 }
+
+  constructor(g: Graph) {
+    this.g = g
+  }
+
+  update(edge: Edge, x: number, z: number): void {
+    if (edge.id === this.at.edge && Math.hypot(x - this.at.x, z - this.at.z) < REBUILD_AFTER) return
+    this.at = { x, z, edge: edge.id }
+    this.lines = smoothOutline(this.g, this.g.reachable(edge, x, z, REACH), x, z, REACH)
+    this.version++
+  }
+
+  /** How much further out the car can go here than the plain widths say. Negative where it is less. */
+  slack(x: number, z: number): number {
+    let best = Infinity, moved = 0
+    for (const { from, moved: m, closed } of this.lines) for (let i = closed ? 0 : 1; i < from.length; i++) {
+      const j = (i + from.length - 1) % from.length, [ax, az] = from[j]!, [bx, bz] = from[i]!
+      if (Math.abs(ax - x) > 8 || Math.abs(az - z) > 8) continue
+      const ux = bx - ax, uz = bz - az
+      const t = Math.min(1, Math.max(0, ((x - ax) * ux + (z - az) * uz) / (ux * ux + uz * uz || 1)))
+      const d = Math.hypot(ax + ux * t - x, az + uz * t - z)
+      if (d < best) { best = d; moved = m[j]! + (m[i]! - m[j]!) * t }
+    }
+    // Only at the edge. In the middle of a junction it has no meaning.
+    return moved * Math.min(1, Math.max(0, (CAR_HALF + MOST_OUT + 3 - best) / 2))
+  }
+}
+
+export function smoothOutline(g: Graph, roads: Edge[], x: number, z: number, radius: number): Line[] {
+  const { segments, outward, past, exact } = roadOutline(g, roads, x, z, radius)
+  return chains(segments, outward).map(({ rows, closed }) => {
+    const even = resample(rows, closed), n = even.length
+    const raw = even.map((p) => [p[0]!, p[2]!])
+    const known = raw.map(([px, pz]) => exact(px!, pz!)), bends = corners(raw, closed)
+    const curve = closed && n < ISLAND ? raw : smoothCurve(raw, WAVE, Infinity, closed, bends.map((b, i) => (known[i] ? Math.max(b, MEASURED) : b)))
+    const place = raw.map(([px, pz], i) => {
+      const dx = curve[i]![0]! - px!, dz = curve[i]![1]! - pz!, d = Math.hypot(dx, dz)
+      const most = dx * even[i]![3]! + dz * even[i]![4]! < 0 ? MOST_IN : MOST_OUT
+      const k = d > 1e-6 ? (most * Math.tanh(d / most)) / d : 0
+      return { x: px! + dx * k, z: pz! + dz * k, moved: past(px! + dx * k, pz! + dz * k) }
+    })
+    const next = (i: number, by: number) => place[closed ? (i + by + n) % n : Math.min(n - 1, Math.max(0, i + by))]!
+    return {
+      closed,
+      points: place.map((p, i) => [p.x, even[i]![1]!, p.z]),
+      outward: place.map((_, i) => {
+        const a = next(i, -1), b = next(i, 1), l = Math.hypot(b.x - a.x, b.z - a.z) || 1
+        const nx = (b.z - a.z) / l, nz = -(b.x - a.x) / l
+        return nx * even[i]![3]! + nz * even[i]![4]! < 0 ? [-nx, -nz] : [nx, nz]
+      }),
+      from: raw as [number, number][],
+      moved: place.map((p) => p.moved),
+    }
+  })
+}
+
+/** How firmly each point stays in place. High at the corners of streets, where the line turns for good. */
+function corners(raw: number[][], closed: boolean): number[] {
+  const n = raw.length, at = (i: number) => raw[closed ? ((i % n) + n) % n : Math.min(n - 1, Math.max(0, i))]!
+  const turn = raw.map((p, i) => {
+    const a = at(i - CORNER), b = at(i + CORNER)
+    const x = p[0]! - a[0]!, z = p[1]! - a[1]!, u = b[0]! - p[0]!, v = b[1]! - p[1]!
+    return Math.abs(Math.atan2(x * v - z * u, x * u + z * v))
+  })
+  return turn.map((t) => 1 + HOLD * Math.min(1, Math.max(0, (t - 0.35) / 0.35)))
+}
+
+/** Joins loose pieces into lines. Rows are x, height, z, and x, z of the way out. */
+function chains(segments: number[], outward: number[]): { rows: number[][]; closed: boolean }[] {
+  const n = segments.length / 6, ends = new Map<string, number[]>()
+  const row = (i: number, end: number) => [...segments.slice(i * 6 + end * 3, i * 6 + end * 3 + 3), ...outward.slice(i * 4 + end * 2, i * 4 + end * 2 + 2)]
+  const key = (i: number, end: number) => `${segments[i * 6 + end * 3]!.toFixed(4)},${segments[i * 6 + end * 3 + 2]!.toFixed(4)}`
+  for (let i = 0; i < n; i++) for (const end of [0, 1]) {
+    const k = key(i, end), list = ends.get(k)
+    if (list) list.push(i * 2 + end)
+    else ends.set(k, [i * 2 + end])
+  }
+  const used = new Uint8Array(n), out: { rows: number[][]; closed: boolean }[] = []
+  const walk = (start: number, end: number): number[][] => {
+    const rows: number[][] = []
+    for (let i = start, e = end; ;) {
+      used[i] = 1
+      rows.push(row(i, e))
+      const go = ends.get(key(i, e))!.find((v) => !used[v >> 1])
+      if (go === undefined) return rows
+      i = go >> 1
+      e = 1 - (go & 1)
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    if (used[i]) continue
+    const ahead = walk(i, 1), back = walk(i, 0), rows = [...back.reverse(), ...ahead]
+    const a = rows[0]!, b = rows.at(-1)!
+    const closed = rows.length > 3 && Math.hypot(a[0]! - b[0]!, a[2]! - b[2]!) < 1e-3
+    if (closed) rows.pop()
+    out.push({ rows, closed })
+  }
+  return out
+}
+
+/** The same line with points about a metre apart. */
+function resample(rows: number[][], closed: boolean): number[][] {
+  const all = closed ? [...rows, rows[0]!] : rows, cum = [0]
+  for (let i = 1; i < all.length; i++) cum.push(cum[i - 1]! + Math.hypot(all[i]![0]! - all[i - 1]![0]!, all[i]![2]! - all[i - 1]![2]!))
+  const length = cum.at(-1)!, n = Math.max(1, Math.round(length)), out: number[][] = []
+  for (let k = 0, i = 1; k < (closed ? n : n + 1); k++) {
+    const s = (k / n) * length
+    while (i < all.length - 1 && cum[i]! < s) i++
+    const t = (s - cum[i - 1]!) / (cum[i]! - cum[i - 1]! || 1)
+    out.push(all[i]!.map((v, c) => all[i - 1]![c]! + (v - all[i - 1]![c]!) * t))
+  }
+  return out
+}

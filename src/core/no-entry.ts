@@ -8,19 +8,20 @@ export interface NoEntry {
 
 /**
  * Exits of one-way streets that a driver could turn into by mistake.
- * Skips places nobody can turn from, like merges and splits of the same road.
+ * Skips two-way streets that the map splits, where any lane is allowed, and
+ * places nobody can turn from, like merges and splits of the same road.
  */
 export function noEntries(g: Graph): NoEntry[] {
   const out: NoEntry[] = []
   for (const e of g.edges) {
     // Tiny pieces are the inside of a big junction. The sign belongs on its far side.
-    if (!e.oneway || e.tunnel || e.len < 14 || g.byNode[e.b]!.length < 2) continue
+    if (!e.oneway || e.twins.length || e.tunnel || e.len < 14 || g.byNode[e.b]!.length < 2) continue
     const back = awayFrom(g, e, true)
     let tempting = false, cross = 0
     for (const id of g.byNode[e.b]!) {
       const o = g.edges[id]!
       if (o === e) continue
-      cross = Math.max(cross, o.half)
+      cross = Math.max(cross, ...o.sides)
       for (const atB of [true, false]) {
         // Can you drive towards this node on the other street?
         if ((atB ? o.b : o.a) !== e.b || (!atB && o.oneway)) continue

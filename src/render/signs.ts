@@ -32,7 +32,7 @@ function onRoad(g: Graph, x: number, z: number): boolean {
   return g.near(x, z, 20).some((e) => {
     if (e.tunnel) return false
     const p = g.project(e, x, z)
-    return p.d < g.room(e, p.along, p.side) + 1
+    return p.d < g.kerb(e, p, x, z)
   })
 }
 
@@ -69,7 +69,7 @@ function findPlates(g: Graph): Plate[] {
     for (const e of arms) if (e.name && !e.tunnel) named.set(e.name, [...(named.get(e.name) ?? []), e])
     for (const [name, own] of named) {
       own.sort((a, b) => b.len - a.len)
-      const cross = Math.max(4, ...arms.filter((e) => e.name !== name).map((e) => e.half))
+      const cross = Math.max(4, ...arms.filter((e) => e.name !== name).flatMap((e) => e.sides))
       const width = PLATE * (0.65 + name.length * 0.25)
       const mine = byName.get(name) ?? []
       byName.set(name, mine)

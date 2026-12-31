@@ -1,19 +1,5 @@
 [
   {
-    "name": "Nusle bridge, on top",
-    "lat": 50.06562,
-    "lon": 14.430493,
-    "heading": 359,
-    "alt": 237.4
-  },
-  {
-    "name": "Nusle bridge, below",
-    "lat": 50.06397,
-    "lon": 14.430558,
-    "heading": 104,
-    "alt": 215.4
-  },
-  {
     "name": "Mrazovka tunnel, before exit",
     "lat": 50.062137,
     "lon": 14.405839,
@@ -28,20 +14,6 @@
     "alt": 182.4
   },
   {
-    "name": "Na Veseli underpass",
-    "lat": 50.054647,
-    "lon": 14.438932,
-    "heading": 229,
-    "alt": 255.4
-  },
-  {
-    "name": "Rasinovo, roof over the lane",
-    "lat": 50.069711,
-    "lon": 14.414658,
-    "heading": 353,
-    "alt": 192.1
-  },
-  {
     "name": "Bridge",
     "lat": 50.053835,
     "lon": 14.407597,
@@ -54,5 +26,33 @@
     "lon": 14.408006,
     "heading": 165,
     "alt": 199.5
+  },
+  {
+    "name": "bug: extraneous wrong way sign",
+    "lat": 50.084524,
+    "lon": 14.42924,
+    "heading": 35,
+    "alt": 195.3
+  },
+  {
+    "name": "bug: gitch texture",
+    "lat": 50.093931,
+    "lon": 14.439167,
+    "heading": 81,
+    "alt": 187
+  },
+  {
+    "name": "bug: glitchy edges",
+    "lat": 50.093527,
+    "lon": 14.432547,
+    "heading": 262,
+    "alt": 183.3
+  },
+  {
+    "name": "weird round shape above me",
+    "lat": 50.037254,
+    "lon": 14.408061,
+    "heading": 204,
+    "alt": 197.8
   }
 ]

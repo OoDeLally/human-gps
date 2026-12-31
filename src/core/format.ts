@@ -20,6 +20,14 @@ export interface Place {
   along: number
 }
 
+/** A bridge for pedestrians above a road. Both sides have the same number of points, as x,z pairs in dm. */
+export interface Footbridge {
+  left: number[]
+  right: number[]
+  /** Height of the deck at both ends in dm */
+  ends: [number, number]
+}
+
 export interface CityData {
   builtFrom: string
   heights: HeightMeta
@@ -29,5 +37,8 @@ export interface CityData {
   /** Road surface height per node in dm */
   nodeHeights: number[]
   edges: PackedEdge[]
+  /** Half width to the left and right of every edge in dm. Without it both sides use the one from the lanes. */
+  sides?: number[]
   places: Place[]
+  footbridges: Footbridge[]
 }

@@ -1,11 +1,13 @@
 import { el } from '../ui/dom.ts'
 import './menu.css'
+import { teleportSection, type TeleportHost } from './teleport.ts'
 
 const KEY = 'debug-options'
 
 /** Every switch in the menu. Add a line here to get a new one. */
 const OPTIONS = {
   noPolice: { label: 'No police', help: 'Drive the wrong way without being stopped' },
+  resume: { label: 'Resume after reload', help: 'Reloading the page continues the same trip where the car was' },
 }
 export type DebugOptions = Record<keyof typeof OPTIONS, boolean>
 
@@ -16,7 +18,7 @@ function load(): DebugOptions {
 }
 
 /** Debug menu on ~. Only loaded by the dev server, see main.ts. Returns the live options. */
-export function installDebugMenu(pause: (on: boolean) => void): DebugOptions {
+export function installDebugMenu(host: TeleportHost & { pause(on: boolean): void }): DebugOptions {
   const options = load()
   const badge = el('div', { className: 'debug-badge' })
   const mark = () => {
@@ -32,29 +34,45 @@ export function installDebugMenu(pause: (on: boolean) => void): DebugOptions {
     } })
     return el('label', {}, box, el('span', {}, o.label, el('small', { textContent: o.help })))
   })
-  const panel = el('section', { className: 'debug-menu', hidden: true, ariaLabel: 'Debug menu' }, el('h2', { textContent: 'Debug' }), ...rows)
+  const teleport = teleportSection(host, () => open(false))
+  const panel = el('section', { className: 'debug-menu', hidden: true, ariaLabel: 'Debug menu' }, 
+    el('div', { className: 'switches' }, el('h2', { textContent: 'Debug' }), ...rows), teleport.root)
   document.body.append(panel, badge)
   mark()
 
   function open(on: boolean): void {
     panel.hidden = !on
-    pause(on)
-    if (on) panel.querySelector('input')?.focus()
-    else (document.activeElement as HTMLElement | null)?.blur()
+    host.pause(on)
+    if (on) {
+      teleport.refresh()
+      panel.querySelector('input')?.focus()
+    } else (document.activeElement as HTMLElement | null)?.blur()
   }
   // The physical key works on every layout, with or without Shift.
   const isKey = (e: KeyboardEvent) => e.code === 'Backquote' || e.key === '~'
 
-  // Capture, so no key reaches the car or the other debug menu while this one is open.
+  /** Up and down walk through the switches, the spots and the name field. */
+  function step(by: number): void {
+    const stops = [...panel.querySelectorAll<HTMLElement>('input, li button:not(.remove)')]
+    const row = document.activeElement?.closest('li')
+    const at = stops.findIndex((s) => s === document.activeElement || (row && row === s.closest('li')))
+    stops[at < 0 ? 0 : (at + by + stops.length) % stops.length]?.focus()
+  }
+
+  // Capture, so no key reaches the car while the menu is open.
   addEventListener('keydown', (e) => {
     if (panel.hidden) {
-      const busy = document.querySelector('.teleport:not([hidden])')
-      if (!isKey(e) || e.repeat || busy) return
+      if (!isKey(e) || e.repeat) return
       open(true)
     } else {
       e.stopPropagation()
-      if (e.repeat || (!isKey(e) && e.key !== 'Escape')) return
-      open(false)
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') step(e.key === 'ArrowDown' ? 1 : -1)
+      else {
+        // On some keyboards this key is a letter, so it has to work in the name of a spot.
+        const typing = document.activeElement instanceof HTMLInputElement && document.activeElement.type !== 'checkbox'
+        if (e.repeat || (e.key !== 'Escape' && (!isKey(e) || typing))) return
+        open(false)
+      }
     }
     e.preventDefault()
     e.stopPropagation()

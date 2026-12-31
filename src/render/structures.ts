@@ -1,26 +1,33 @@
 import * as THREE from 'three'
-import type { Edge, Graph } from '../core/graph.ts'
+import { laneEdge, laneLines, type Edge, type Graph } from '../core/graph.ts'
 import { CAR_HALF } from '../core/outline.ts'
-import { REACH } from './road-walls.ts'
-import type { Photo } from './tiles.ts'
+import type { RoadColors } from './road-colors.ts'
+import { halo } from './halo.ts'
+import { REACH, type Border } from '../core/border.ts'
+import { TUNNEL_MARK, type Photo } from './tiles.ts'
 
 const RADIUS = 420
+/** Bridges and tunnels start see-through and get solid over this many metres, so they merge with the photo */
+export const MERGE = 8
+/** Shorter seen from inside a tunnel, so the road is solid at the mouth. The flat ground below ends soon after it. */
+const MERGE_INSIDE = 4
+/** How far the filling below the tunnel road reaches in from the edge */
+const FILL = 6
 
-type Rgb = [number, number, number]
-const TUBE: Rgb = [0.2, 0.2, 0.21]
-const TUBE_RAIL: Rgb = [0.9, 0.62, 0.25]
-const RAIL: Rgb = [0.75, 0.74, 0.7]
-const PAINT: Rgb = [0.92, 0.92, 0.9]
+export type Rgb = [number, number, number]
+export const TUBE: Rgb = [0.055, 0.056, 0.062]
+export const RAIL: Rgb = [0.75, 0.74, 0.7]
+export const PAINT: Rgb = [0.92, 0.92, 0.9]
 
 /** Collects triangles, then turns them into one geometry. */
-class Shape {
+export class Shape {
   private readonly pos: number[] = []
   private readonly col: number[] = []
   private readonly index: number[] = []
 
-  point(x: number, y: number, z: number, c: Rgb): number {
+  point(x: number, y: number, z: number, c: Rgb, alpha = 1): number {
     this.pos.push(x, y, z)
-    this.col.push(...c)
+    this.col.push(...c, alpha)
     return this.pos.length / 3 - 1
   }
 
@@ -36,7 +43,7 @@ class Shape {
   build(): THREE.BufferGeometry {
     const g = new THREE.BufferGeometry()
     g.setAttribute('position', new THREE.Float32BufferAttribute(this.pos, 3))
-    g.setAttribute('color', new THREE.Float32BufferAttribute(this.col, 3))
+    g.setAttribute('color', new THREE.Float32BufferAttribute(this.col, 4))
     g.setIndex(this.index)
     g.computeVertexNormals()
     g.computeBoundingBox()
@@ -44,13 +51,18 @@ class Shape {
   }
 }
 
-interface Structure {
+/** A surface painted with the photos below it */
+export interface Deck {
   group: THREE.Group
-  /** The road surface. Bridges get it painted with the photos below. */
   deck: THREE.BufferGeometry
-  solid: THREE.Mesh<THREE.BufferGeometry, THREE.MeshLambertMaterial>
   photos: Map<THREE.Texture, THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>>
+}
+
+interface Structure extends Deck {
+  solid: THREE.Mesh<THREE.BufferGeometry, THREE.MeshLambertMaterial>
   opacity: number
+  /** Which road colours it was built with */
+  stamp: number
 }
 
 /** Bridge decks, covered with the aerial photo beneath them, and tunnel tubes. */
@@ -59,15 +71,25 @@ export class Structures {
   private readonly live = new Map<Edge, Structure>()
   private readonly g: Graph
   private readonly lift: number
+  private readonly filling = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshLambertMaterial({
+    vertexColors: true, side: THREE.DoubleSide, transparent: true, polygonOffset: true, polygonOffsetUnits: -200,
+    stencilWrite: true, stencilRef: TUNNEL_MARK, stencilZPass: THREE.ReplaceStencilOp,
+  }))
+  private filled = ''
+  private readonly colors: RoadColors
 
-  constructor(g: Graph, exaggeration: number) {
+  constructor(g: Graph, exaggeration: number, colors: RoadColors) {
     this.g = g
+    this.colors = colors
     this.lift = exaggeration
+    this.filling.frustumCulled = false
+    this.filling.renderOrder = 1.2
+    this.group.add(this.filling)
   }
 
   update(x: number, z: number, carY: number, on: Edge, photos: Photo[]): void {
     const show = new Set(this.g.near(x, z, RADIUS).filter((e) => e.bridge || (e.tunnel && on.tunnel)))
-    for (const [e, s] of this.live) if (!show.has(e)) {
+    for (const [e, s] of this.live) if (!show.has(e) || (e.tunnel && s.stamp !== this.colors.stamp(e))) {
       this.group.remove(s.group)
       for (const m of s.photos.values()) m.material.dispose()
       s.deck.dispose()
@@ -82,7 +104,7 @@ export class Structures {
         this.live.set(e, s)
         this.group.add(s.group)
       }
-      if (e.bridge) this.paint(s, photos)
+      if (e.bridge) paint(s, photos)
 
       // See through a deck that would hide the car.
       const p = this.g.project(e, x, z)
@@ -102,29 +124,42 @@ export class Structures {
     }
   }
 
-  /** One copy of the deck per photo below it. Each copy only draws its own square. */
-  private paint(s: Structure, photos: Photo[]): void {
-    const box = s.deck.boundingBox!
-    const wanted = new Map(photos
-      .filter((p) => p.x < box.max.x && p.x + p.size > box.min.x && p.z < box.max.z && p.z + p.size > box.min.z)
-      .map((p) => [p.map, p]))
-    for (const [map, m] of s.photos) if (!wanted.has(map)) {
-      s.group.remove(m)
-      m.material.dispose()
-      s.photos.delete(map)
+  /**
+   * Fills the tunnel road up to its smooth edge. The pieces of road end at their
+   * own plain edges, which leaves gaps where that edge was smoothed.
+   */
+  fill(border: Border, inside: boolean): void {
+    this.filling.visible = inside
+    if (!inside) return
+    const near = new Set(border.lines.flatMap((l) => l.points.filter((_, i) => i % 8 === 0)).flatMap(([x, , z]) => this.g.near(x, z, 5).filter((e) => e.tunnel)))
+    const key = `${border.version} ${[...near].map((e) => `${e.id}:${this.colors.stamp(e)}`).join()}`
+    if (key === this.filled) return
+    this.filled = key
+    const shape = new Shape()
+    for (const { points, outward, closed } of border.lines) {
+      let last: number[] | null = null
+      for (let i = 0; i < points.length + (closed ? 1 : 0); i++) {
+        const [x, y, z] = points[i % points.length]!, [ox, oz] = outward[i % points.length]!
+        let e: Edge | null = null, along = 0, gap = 2.5
+        for (const o of near) {
+          const p = this.g.project(o, x, z), d = p.d - this.g.kerb(o, p, x, z)
+          if (d < gap && Math.abs(this.g.heightOn(o, p.along, p.x, p.z) - y) < 3) { gap = d; e = o; along = p.along }
+        }
+        if (!e) { last = null; continue }
+        // Just below the road itself, which covers most of it
+        const h = y * this.lift + 0.03, color = this.colors.at(e, along), alpha = this.merge(e, along)
+        const now = [shape.point(x, h, z, color, alpha), shape.point(x - ox * FILL, h, z - oz * FILL, color, alpha)]
+        if (last) shape.quad(last[0]!, last[1]!, now[0]!, now[1]!)
+        last = now
+      }
     }
-    for (const [map, p] of wanted) if (!s.photos.has(map)) {
-      const m = new THREE.Mesh(s.deck, photoMaterial(p))
-      m.renderOrder = 1
-      s.photos.set(map, m)
-      s.group.add(m)
-    }
+    this.filling.geometry.dispose()
+    this.filling.geometry = shape.build()
   }
 
   private build(e: Edge): Structure {
     const deck = new Shape(), solid = new Shape()
     const surface = e.tunnel ? solid : deck
-    const rail = e.tunnel ? TUBE_RAIL : RAIL
     const joined = (n: number) => this.g.byNode[n]!.length >= 3
     const steps = Math.max(2, Math.ceil(e.len / 4))
     let last: number[] | null = null
@@ -141,35 +176,54 @@ export class Structures {
         if (this.opensAt(e, p.x - p.tz * o, p.z + p.tx * o, y / this.lift)) return [0, 0] as const
         return [Math.sign(o) * 0.3, up] as const
       }
+      const alpha = this.merge(e, s)
+      const floor = e.tunnel ? this.colors.at(e, s) : TUBE
       const [lOut, lUp] = railAt(l), [rOut, rUp] = railAt(r)
-      const at = (shape: Shape, o: number, h: number, c: Rgb) => shape.point(p.x - p.tz * o, y + h, p.z + p.tx * o, c)
+      const at = (shape: Shape, o: number, h: number, c: Rgb) => shape.point(p.x - p.tz * o, y + h, p.z + p.tx * o, c, alpha)
       const now = [
-        at(surface, l, 0, TUBE), at(surface, r, 0, TUBE),
-        at(solid, l + lOut, lUp, rail), at(solid, l, 0, rail), at(solid, r, 0, rail), at(solid, r + rOut, rUp, rail),
+        at(surface, l, 0, floor), at(surface, r, 0, floor),
+        at(solid, l + lOut, lUp, RAIL), at(solid, l, 0, RAIL), at(solid, r, 0, RAIL), at(solid, r + rOut, rUp, RAIL),
       ]
       if (last) {
         surface.quad(last[0]!, last[1]!, now[0]!, now[1]!)
-        solid.quad(last[2]!, last[3]!, now[2]!, now[3]!)
-        solid.quad(last[4]!, last[5]!, now[4]!, now[5]!)
+        // Tunnels have no rails, the glow of the road walls marks their edges.
+        if (e.bridge) {
+          solid.quad(last[2]!, last[3]!, now[2]!, now[3]!)
+          solid.quad(last[4]!, last[5]!, now[4]!, now[5]!)
+        }
       }
       last = now
     }
     this.addPads(e, surface)
-    if (e.tunnel) this.addLaneLines(e, solid)
+    if (e.tunnel) {
+      this.addLaneLines(e, solid)
+      this.addApron(e, true, solid, MERGE_INSIDE)
+      this.addApron(e, false, solid, MERGE_INSIDE)
+    }
 
-    const mesh = new THREE.Mesh(solid.build(), new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true }))
+    const mesh = new THREE.Mesh(solid.build(), new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true, polygonOffset: e.tunnel, polygonOffsetUnits: -400 }))
+    // Marks the road on screen, for the photo above it.
+    if (e.tunnel) Object.assign(mesh.material, { stencilWrite: true, stencilRef: TUNNEL_MARK, stencilZPass: THREE.ReplaceStencilOp })
     mesh.renderOrder = 1
     const group = new THREE.Group()
     group.add(mesh)
-    return { group, deck: deck.build(), solid: mesh, photos: new Map(), opacity: 1 }
+    return { group, deck: deck.build(), solid: mesh, photos: new Map(), opacity: 1, stamp: e.tunnel ? this.colors.stamp(e) : 0 }
+  }
+
+  /** 0 where this piece meets a normal road, 1 further along. */
+  private merge(e: Edge, along: number): number {
+    const open = (n: number) => this.g.byNode[n]!.some((id) => { const o = this.g.edges[id]!; return e.tunnel ? !o.tunnel : !o.bridge && !o.tunnel })
+    const over = Math.min(e.tunnel ? MERGE_INSIDE : MERGE, e.len / 3)
+    const lead = (n: number) => (e.tunnel ? this.colors.lead(n).length : 0)
+    return Math.min(1, open(e.a) ? (along + lead(e.a)) / over : 1, open(e.b) ? (e.len - along + lead(e.b)) / over : 1)
   }
 
   /** Whether you can drive on from this spot onto another road. Same rules as the walls. */
-  private opensAt(e: Edge, x: number, z: number, y: number): boolean {
+  opensAt(e: Edge, x: number, z: number, y: number): boolean {
     const over = this.g.near(x, z, 15).filter((o) => {
       if (o === e) return false
       const p = this.g.project(o, x, z)
-      return p.d < this.g.room(o, p.along, p.side) + CAR_HALF - 0.2 && Math.abs(this.g.heightOn(o, p.along, p.x, p.z) - y) < 5
+      return !this.g.pastMouth(o, p, x, z) && p.d < this.g.kerb(o, p, x, z) - 0.2 && Math.abs(this.g.heightOn(o, p.along, p.x, p.z) - y) < 5
     })
     if (!over.length) return false
     const linked = new Set(this.g.reachable(e, x, z, REACH))
@@ -184,50 +238,160 @@ export class Structures {
       const s = n === e.a ? 0 : e.len
       const r = Math.min(this.g.room(e, s, -1), this.g.room(e, s, 1)) + CAR_HALF
       const x = this.g.nodeX[n]!, z = this.g.nodeZ[n]!, y = this.g.heightOn(e, s, x, z) * this.lift + 0.06
-      const centre = shape.point(x, y, z, TUBE)
+      const color = e.tunnel ? this.colors.at(e, s) : TUBE
+      const centre = shape.point(x, y, z, color)
       let last = -1
       for (let k = 0; k <= 28; k++) {
         const a = (k / 28) * Math.PI * 2
-        const now = shape.point(x + Math.cos(a) * r, y, z + Math.sin(a) * r, TUBE)
+        const now = shape.point(x + Math.cos(a) * r, y, z + Math.sin(a) * r, color)
         if (last >= 0) shape.triangle(centre, now, last)
         last = now
       }
     }
   }
 
-  /** Dashes, the only thing that gives a sense of speed in a tunnel. */
-  private addLaneLines(e: Edge, shape: Shape): void {
-    const lanes = Math.max(2, Math.round((e.half * 2 - 4) / 3.4))
-    for (let s = 3; s + 3 < e.len; s += 9) for (let k = 1; k < lanes; k++) {
-      const o = -e.half + 2 + ((e.half * 2 - 4) * k) / lanes
-      const [a, b, c, d] = ([[s, -0.09], [s, 0.09], [s + 3, -0.09], [s + 3, 0.09]] as const).map(([along, side]) => {
-        const p = this.g.pointAt(e, along)
-        return shape.point(p.x - p.tz * (o + side), this.g.heightOn(e, along, p.x, p.z) * this.lift + 0.14, p.z + p.tx * (o + side), PAINT)
-      }) as [number, number, number, number]
-      shape.quad(a, b, c, d)
+  /** Dashes between lanes, the only thing that gives a sense of speed in a tunnel, and solid lines around them. */
+  addLaneLines(e: Edge, shape: Shape, from = 0, to = e.len, alpha = (along: number) => this.merge(e, along)): void {
+    const point = (along: number, o: number, y: number) => {
+      const p = this.g.pointAt(e, along), x = p.x - p.tz * o, z = p.z + p.tx * o
+      return shape.point(x, this.topFloor(x, z, y) * this.lift + 0.14, z, PAINT, alpha(along))
     }
+    const height = (along: number) => { const p = this.g.pointAt(e, along); return this.g.heightOn(e, along, p.x, p.z) }
+    for (let s = 3; s + 3 < e.len; s += 9) for (const o of laneLines(e.lanes)) {
+      if (s < from || s + 3 > to) continue
+      const a = height(s), b = height(s + 3)
+      shape.quad(point(s, o - 0.09, a), point(s, o + 0.09, a), point(s + 3, o - 0.09, b), point(s + 3, o + 0.09, b))
+    }
+
+    // Solid lines where the lanes end, so the margin beside them does not look like a wider lane.
+    const n = Math.max(1, Math.ceil(e.len / 3)), edge = laneEdge(e.lanes)
+    for (const side of [-1, 1]) {
+      let last: [number, number] | null = null
+      for (let i = 0; i <= n; i++) {
+        const s = (i / n) * e.len, m = this.g.middle(e, s)
+        if (s < from || s > to) { last = null; continue }
+        const y = height(s)
+        let o = side * edge, draw = true
+        if (m && Math.sign(m.offset) === side && Math.abs(m.offset) < edge + 0.4) {
+          // No room for a strip between the directions, so they share one line. Only one of them draws it.
+          o = m.offset
+          draw = m.other.id > e.id
+        } else draw = !this.onLanes(e, s, o, y)
+        if (!draw) { last = null; continue }
+        const now: [number, number] = [point(s, o - 0.09, y), point(s, o + 0.09, y)]
+        if (last) shape.quad(last[0], last[1], now[0], now[1])
+        last = now
+      }
+    }
+  }
+
+  /** Extends a tunnel road out of its mouth, where it fades in. */
+  addApron(e: Edge, fromA: boolean, shape: Shape, over: number): void {
+    const { g } = this, { length, side } = this.colors.lead(fromA ? e.a : e.b)
+    if (!length) return
+    const k = fromA ? 1 : -1, end = fromA ? 0 : e.len, p = g.pointAt(e, end)
+    const nx = p.tx * k, nz = p.tz * k, y = g.heightOn(e, end, p.x, p.z)
+    // On the lanes of another tunnel it would hide them.
+    const mx = p.x - nx * length / 2, mz = p.z - nz * length / 2
+    if (g.near(mx, mz, 15).some((o) => {
+      const v = g.project(o, mx, mz)
+      return o !== e && o.tunnel && v.along > 1 && v.along < o.len - 1 && v.d < o.half && Math.abs(g.heightOn(o, v.along, v.x, v.z) - y) < 2
+    })) return
+    // s metres before the mouth, o metres to the right when driving in
+    const at = (s: number, o: number, h: number, c: Rgb, alpha: number) => {
+      const cx = p.x - nx * s, cz = p.z - nz * s
+      const ground = Math.min(y + 0.5, Math.max(y - 0.5, g.terrain.at(cx, cz)))
+      return shape.point(cx - nz * o, ground * this.lift + h, cz + nx * o, c, alpha * Math.min(1, (length - s) / Math.min(over, length)))
+    }
+    const l = -g.room(e, end, -k) - CAR_HALF, r = g.room(e, end, k) + CAR_HALF
+    // The side away from the other direction gets a soft edge.
+    const across: [number, number][] = [[l, side < 0 ? 1 : 0], [l + 1.5, 1], [r - 1.5, 1], [r, side > 0 ? 1 : 0]]
+    const n = Math.ceil(length / 2)
+    let last: number[] | null = null
+    for (let i = 0; i <= n; i++) {
+      // Reaches a bit into the tunnel, so there is no gap between the two.
+      const s = i ? (i / n) * length : -0.4, c = this.colors.at(e, end - s * k)
+      const now = across.map(([o, alpha]) => at(s, o, 0.08, c, i ? alpha : 1))
+      if (last) for (let j = 0; j < 3; j++) shape.quad(last[j]!, last[j + 1]!, now[j]!, now[j + 1]!)
+      last = now
+    }
+    const strip = (s0: number, s1: number, o: number) => shape.quad(
+      at(s0, o - 0.09, 0.14, PAINT, 1), at(s0, o + 0.09, 0.14, PAINT, 1), at(s1, o - 0.09, 0.14, PAINT, 1), at(s1, o + 0.09, 0.14, PAINT, 1))
+    for (let i = 0; i < n; i++) for (const o of [-1, 1]) strip((i / n) * length, ((i + 1) / n) * length, o * laneEdge(e.lanes))
+    // Dashes go on in the same rhythm.
+    const first = fromA ? 3 : ((3 - (e.len % 9)) + 9) % 9
+    for (let s = first; s + 3 <= length; s += 9) for (const o of laneLines(e.lanes)) strip(s, s + 3, o)
+  }
+
+  /** Tunnel floors overlap at forks and between directions. Paint goes on the highest, or it gets covered. */
+  private topFloor(x: number, z: number, y: number): number {
+    let top = y
+    for (const o of this.g.near(x, z, 15)) {
+      if (!o.tunnel) continue
+      const q = this.g.project(o, x, z), h = this.g.heightOn(o, q.along, q.x, q.z)
+      if (h > top && h < y + 2 && q.d < this.g.room(o, q.along, q.side) + CAR_HALF + 0.2) top = h
+    }
+    return top
+  }
+
+  /** Whether a spot beside this tunnel is on the lanes of another one, for example at a fork. */
+  private onLanes(e: Edge, along: number, offset: number, y: number): boolean {
+    const p = this.g.pointAt(e, along), x = p.x - p.tz * offset, z = p.z + p.tx * offset
+    return this.g.near(x, z, 15).some((o) => {
+      if (o === e || !o.tunnel) return false
+      const q = this.g.project(o, x, z)
+      return q.d < laneEdge(o.lanes) - 0.2 && q.along > 0.01 && q.along < o.len - 0.01
+        && Math.abs(this.g.heightOn(o, q.along, q.x, q.z) - y) < 2
+    })
+  }
+}
+
+/** One copy of the deck per photo below it. Each copy only draws its own square. With `car`, it never hides the car. */
+export function paint(s: Deck, photos: Photo[], car?: { value: THREE.Vector3 }): void {
+  const box = s.deck.boundingBox!
+  const wanted = new Map(photos
+    .filter((p) => p.x < box.max.x && p.x + p.size > box.min.x && p.z < box.max.z && p.z + p.size > box.min.z)
+    .map((p) => [p.map, p]))
+  for (const [map, m] of s.photos) if (!wanted.has(map)) {
+    s.group.remove(m)
+    m.material.dispose()
+    s.photos.delete(map)
+  }
+  for (const [map, p] of wanted) if (!s.photos.has(map)) {
+    const m = new THREE.Mesh(s.deck, photoMaterial(p, car))
+    m.renderOrder = car ? 2 : 1
+    s.photos.set(map, m)
+    s.group.add(m)
   }
 }
 
 /** Projects one photo straight down and draws nothing outside of it. */
-function photoMaterial(p: Photo): THREE.ShaderMaterial {
+function photoMaterial(p: Photo, car?: { value: THREE.Vector3 }): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     transparent: true,
     side: THREE.DoubleSide,
     fog: true,
+    defines: car ? { HALO: '' } : {},
     uniforms: {
       ...THREE.UniformsUtils.clone(THREE.UniformsLib.fog),
       photo: { value: p.map },
       corner: { value: new THREE.Vector2(p.x, p.z) },
       size: { value: p.size },
       opacity: { value: 1 },
+      // After the spread, because every bridge has to follow the same car.
+      car: car ?? { value: new THREE.Vector3() },
     },
     vertexShader: `
       #include <fog_pars_vertex>
       uniform vec2 corner;
       uniform float size;
+      attribute vec4 color;
       varying vec2 at;
+      varying float merge;
+      varying vec3 spot;
       void main() {
+        merge = color.a;
+        spot = position;
         at = (position.xz - corner) / size;
         vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
         gl_Position = projectionMatrix * mvPosition;
@@ -239,10 +403,16 @@ function photoMaterial(p: Photo): THREE.ShaderMaterial {
       uniform sampler2D photo;
       uniform float opacity;
       varying vec2 at;
+      varying float merge;
+      varying vec3 spot;
+      uniform vec3 car;
       void main() {
         vec4 color = texture2D(photo, vec2(at.x, 1.0 - at.y));
         if (at.x < 0.0 || at.y < 0.0 || at.x >= 1.0 || at.y >= 1.0) discard;
-        gl_FragColor = vec4(color.rgb, opacity);
+        gl_FragColor = vec4(color.rgb, opacity * merge);
+        #ifdef HALO
+        ${halo('spot', 'gl_FragColor.a')}
+        #endif
         #include <colorspace_fragment>
         #include <fog_fragment>
       }`,

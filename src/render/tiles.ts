@@ -1,15 +1,42 @@
 import * as THREE from 'three'
+import { Banks, HANGS_AT } from '../core/banks.ts'
 import type { Projection } from '../core/geo.ts'
-import type { Portal } from '../core/portals.ts'
+import type { Mouth } from '../core/portals.ts'
+import type { Cut } from './entrances.ts'
+import { halo } from './halo.ts'
+import { MERGE } from './structures.ts'
 import type { Terrain } from '../core/terrain.ts'
 
 const MAX_PORTALS = 8
 const MAX_TUBE = 32
+const MAX_ENTRANCES = 10
+const MAX_PATCHES = 4
 const ROOT = 16
 const PARALLEL = 14
 const KEEP_MS = 8000
 /** Radius around the car that has any ground at all */
 const HORIZON = 750
+/** Opacity of the photo around a tunnel while the car is in it */
+const IN_TUNNEL = 0.05
+/** The same where it lies above the tunnel road */
+const ABOVE_ROAD = 0.1
+/** Stencil value of the pixels that show a tunnel road */
+export const TUNNEL_MARK = 1
+/** Thickness of the edge of a bank above a road, in metres on screen */
+const LIP = 1.6
+const CONCRETE = 0xb9b7b0
+
+/** Ground: the surface to drive on. Bank: what hangs over it at a tunnel mouth. Veil: the ground again, faintly on top of a tunnel road. */
+type Layer = 'ground' | 'bank' | 'veil'
+
+/** A spot on a bank. Heights are the ones on screen, `rise` and `gap` are real metres. */
+interface Point {
+  x: number
+  z: number
+  y: number
+  rise: number
+  gap: number
+}
 
 interface Tile {
   z: number
@@ -34,16 +61,49 @@ export interface Photo {
   map: THREE.Texture
 }
 
+/** A picture that replaces the photo on a turned rectangle. Its first row starts at x, z and runs along ux, uz. */
+export interface Patch {
+  map: THREE.Texture
+  x: number
+  z: number
+  ux: number
+  uz: number
+  w: number
+  h: number
+}
+
+const NOTHING = new THREE.DataTexture(new Uint8Array(4), 1, 1)
+NOTHING.needsUpdate = true
+
 /** Streams aerial photos around one point: sharp close to the car, coarse far away. */
 export class TileGround {
   readonly group = new THREE.Group()
   /** Shared by every tile. Inside a tunnel only the ground beyond its mouths is drawn. */
   private readonly cut = {
     portals: { value: Array.from({ length: MAX_PORTALS }, () => new THREE.Vector4()) },
+    /** Reach of the road to the left and right, seen when driving out, and its height at each mouth */
+    portalSizes: { value: Array.from({ length: MAX_PORTALS }, () => new THREE.Vector3()) },
     portalCount: { value: -1 },
     /** Points along the tube: x, height, z, radius */
     tube: { value: Array.from({ length: MAX_TUBE }, () => new THREE.Vector4()) },
     tubeCount: { value: 0 },
+    /** x, z, direction into the tunnel */
+    entrances: { value: Array.from({ length: MAX_ENTRANCES }, () => new THREE.Vector4()) },
+    /** Reach to the left and right, height below which the ground goes (or -1 below a bank), length */
+    entranceSizes: { value: Array.from({ length: MAX_ENTRANCES }, () => new THREE.Vector4()) },
+    /** Colour of the road, and its height at the mouth */
+    entranceColors: { value: Array.from({ length: MAX_ENTRANCES }, () => new THREE.Vector4()) },
+    entranceCount: { value: 0 },
+    cutting: { value: true },
+    car: { value: new THREE.Vector3() },
+    patches: { value: Array.from({ length: MAX_PATCHES }, (): THREE.Texture => NOTHING) },
+    patchBoxes: { value: Array.from({ length: MAX_PATCHES }, () => new THREE.Vector4()) },
+    /** Width and height, 0 if unused */
+    patchSizes: { value: Array.from({ length: MAX_PATCHES }, () => new THREE.Vector2()) },
+    /** How much of the photo has made way for the dark */
+    dark: { value: 0 },
+    night: { value: new THREE.Color() },
+    inside: { value: false },
   }
   private readonly roots = new Map<string, Tile>()
   private wanted: Tile[] = []
@@ -52,6 +112,7 @@ export class TileGround {
 
   private readonly proj: Projection
   private readonly terrain: Terrain
+  private readonly banks: Banks
   private readonly url: string
   private readonly maxZoom: number
   private readonly lift: number
@@ -59,6 +120,7 @@ export class TileGround {
   constructor(proj: Projection, terrain: Terrain, url: string, maxZoom: number, exaggeration: number) {
     this.proj = proj
     this.terrain = terrain
+    this.banks = new Banks(terrain)
     this.url = url
     this.maxZoom = maxZoom
     this.lift = exaggeration
@@ -96,30 +158,130 @@ export class TileGround {
    * Pass the mouths of the tunnel the car is in, or null out in the open. Ground
    * on top of the tube is always removed, so it can never bury the car.
    */
-  tunnel(portals: Portal[] | null, tube: [number, number, number, number][] = []): void {
+  tunnel(portals: Mouth[] | null, tube: [number, number, number, number][] = []): void {
     this.cut.tubeCount.value = Math.min(MAX_TUBE, tube.length)
     tube.slice(0, MAX_TUBE).forEach((t, i) => this.cut.tube.value[i]!.set(...t))
     const near = portals?.slice(0, MAX_PORTALS) ?? []
-    near.forEach((p, i) => this.cut.portals.value[i]!.set(p.x, p.z, p.nx, p.nz))
+    near.forEach((p, i) => {
+      this.cut.portals.value[i]!.set(p.x, p.z, p.nx, p.nz)
+      this.cut.portalSizes.value[i]!.set(p.left, p.right, p.y * this.lift)
+    })
     this.cut.portalCount.value = portals ? near.length : -1
   }
 
-  private material(map: THREE.Texture): THREE.MeshLambertMaterial {
-    const m = new THREE.MeshLambertMaterial({ map })
+  /** Pass the entrances around the car, and whether they are drawn. Then the walls above them go. */
+  entrances(cuts: Cut[], drawn: boolean): void {
+    this.cut.cutting.value = drawn
+    const near = cuts.slice(0, MAX_ENTRANCES)
+    near.forEach((c, i) => {
+      this.cut.entrances.value[i]!.set(c.x, c.z, c.nx, c.nz)
+      this.cut.entranceSizes.value[i]!.set(c.left, c.right, c.below ?? -1, c.length)
+      this.cut.entranceColors.value[i]!.set(...c.color, c.level)
+    })
+    this.cut.entranceCount.value = near.length
+  }
+
+  /** How far the view has faded from the photo to `color`. Goes up inside a tunnel and down again after it. */
+  fade(dark: number, color: THREE.Color, inside: boolean): void {
+    for (const m of this.group.children) m.userData.veil.visible = inside
+    this.cut.inside.value = inside
+    this.cut.dark.value = dark * (1 - IN_TUNNEL)
+    this.cut.night.value.copy(color)
+  }
+
+  /** Shared with everything else that turns see-through above the car. */
+  get car(): { value: THREE.Vector3 } {
+    return this.cut.car
+  }
+
+  /** Paints over the photo, closest patches first. */
+  patch(list: Patch[]): void {
+    for (let i = 0; i < MAX_PATCHES; i++) {
+      const p = list[i]
+      this.cut.patches.value[i] = p?.map ?? NOTHING
+      if (p) this.cut.patchBoxes.value[i]!.set(p.x, p.z, p.ux, p.uz)
+      this.cut.patchSizes.value[i]!.set(p?.w ?? 0, p?.h ?? 0)
+    }
+  }
+
+  /** Banks turn see-through where they would hide the car. */
+  carAt(x: number, y: number, z: number): void {
+    this.cut.car.value.set(x, y, z)
+  }
+
+  private material(map: THREE.Texture | null, layer: Layer = 'ground'): THREE.MeshLambertMaterial {
+    const bank = layer === 'bank', veil = layer === 'veil'
+    const m = new THREE.MeshLambertMaterial(map ? { map } : { color: CONCRETE, side: THREE.DoubleSide })
+    if (bank) Object.assign(m, { transparent: true, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 })
+    // One layer of ground per pixel, and only on the road. It lies above the road, so depth doesn't matter.
+    if (veil) Object.assign(m, {
+      transparent: true, depthTest: false, depthWrite: false,
+      stencilWrite: true, stencilRef: TUNNEL_MARK, stencilFunc: THREE.EqualStencilFunc, stencilZPass: THREE.ZeroStencilOp,
+    })
+    // The layers share the code below, so three.js cannot tell them apart by itself.
+    m.customProgramCacheKey = () => layer
     m.onBeforeCompile = (s) => {
       Object.assign(s.uniforms, this.cut)
       s.vertexShader = s.vertexShader
-        .replace('#include <common>', '#include <common>\nvarying vec3 groundPos;')
-        .replace('#include <begin_vertex>', '#include <begin_vertex>\ngroundPos = position;')
+        .replace('#include <common>', '#include <common>\nvarying vec3 groundPos;\nattribute vec2 under;\nvarying vec2 covered;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\ngroundPos = position;\ncovered = under;')
       // Same shape as openness() in core/portals.ts
       s.fragmentShader = s.fragmentShader
         .replace('#include <common>', `#include <common>
           varying vec3 groundPos;
+          varying vec2 covered;
+          uniform vec3 car;
+          uniform float dark;
+          uniform vec3 night;
+          uniform bool inside;
           uniform vec4 tube[${MAX_TUBE}];
           uniform int tubeCount;
           uniform vec4 portals[${MAX_PORTALS}];
-          uniform int portalCount;`)
+          uniform int portalCount;
+          uniform vec4 entrances[${MAX_ENTRANCES}];
+          uniform vec4 entranceSizes[${MAX_ENTRANCES}];
+          uniform vec4 entranceColors[${MAX_ENTRANCES}];
+          uniform int entranceCount;
+          uniform bool cutting;
+          uniform vec3 portalSizes[${MAX_PORTALS}];
+          ${bank ? '' : `
+          uniform sampler2D patches[${MAX_PATCHES}];
+          uniform vec4 patchBoxes[${MAX_PATCHES}];
+          uniform vec2 patchSizes[${MAX_PATCHES}];`}`)
+        .replace('#include <map_fragment>', `#include <map_fragment>
+          ${bank ? '' : Array.from({ length: MAX_PATCHES }, (_, i) => `{
+            vec2 d = groundPos.xz - patchBoxes[${i}].xy, u = patchBoxes[${i}].zw;
+            vec2 q = vec2(dot(d, u), d.y * u.x - d.x * u.y) / max(patchSizes[${i}], vec2(0.001));
+            vec4 p = texture2D(patches[${i}], q);
+            if (patchSizes[${i}].x > 0.0 && q == clamp(q, 0.0, 1.0)) diffuseColor.rgb = mix(diffuseColor.rgb, p.rgb, p.a);
+          }`).join('\n')}`)
         .replace('#include <opaque_fragment>', `
+          vec3 road = vec3(0.05, 0.051, 0.057);
+          float closest = 1e9;
+          for (int i = 0; i < ${MAX_ENTRANCES}; i++) {
+            if (i >= entranceCount) break;
+            vec2 d = groundPos.xz - entrances[i].xy;
+            if (dot(d, d) < closest) { closest = dot(d, d); road = entranceColors[i].rgb; }
+            float into = dot(d, entrances[i].zw);
+            float side = d.y * entrances[i].z - d.x * entrances[i].w;
+            vec4 size = entranceSizes[i];
+            if (!cutting || into < 0.3 || into > size.w) continue;
+            // The flat part stays, because the road fades in on top of it.
+            float over = groundPos.y - entranceColors[i].w;
+            if (over < 0.1) continue;
+            bool between = side > -size.x && side < size.y;
+            if (size.z > 0.0) { if (between && groundPos.y < size.z) discard; }
+            ${bank ? '' : `
+            // A little wider, because the edge of the bank is smoother than the slope below it.
+            else if (between && covered.y > -3.0 && over < 2.5) discard;
+            else if (covered.y > 0.1 && side > -size.x - 3.0 && side < size.y + 3.0) discard;`}
+          }
+          ${bank ? `
+          ${halo('groundPos', 'diffuseColor.a')}` : `
+          // The photo shows the top of the bank, not the road below it.
+          ${veil ? '' : 'outgoingLight = mix(outgoingLight, road, covered.x);'}
+          `}
+          gl_FragDepth = gl_FragCoord.z;
           if (portalCount >= 0) {
             float open = 0.0;
             for (int i = 0; i < ${MAX_PORTALS}; i++) {
@@ -133,8 +295,38 @@ export class TileGround {
               if (i >= tubeCount) break;
               if (groundPos.y > tube[i].y + 3.0 && distance(groundPos.xz, tube[i].xz) < tube[i].w) open = 0.0;
             }
-            if (open <= 0.0) discard;
-            outgoingLight *= open;
+            ${veil ? `diffuseColor.a = ${ABOVE_ROAD} * dark * (1.0 - open);` : `
+            // The road itself runs on into the mouth, where the tunnel road fades in on top of it.
+            // Past the mouth it is lit only below the road, and stays behind it, or bumps in the ground stick out of the tunnel road.
+            float front = open;
+            for (int i = 0; i < ${MAX_PORTALS}; i++) {
+              if (i >= portalCount) break;
+              vec2 d = groundPos.xz - portals[i].xy;
+              float along = dot(d, portals[i].zw);
+              float side = d.y * portals[i].z - d.x * portals[i].w;
+              if (along > -${MERGE + 2}.0 && along < 12.0 && abs(groundPos.y - portalSizes[i].z) < (along < 0.0 ? 0.2 : 1.5)) {
+                float lit = 1.0 - smoothstep(0.0, 1.5, max(side - portalSizes[i].y, -side - portalSizes[i].x) + (along > -0.3 ? 0.0 : 1.5));
+                open = max(open, lit);
+                if (along > -0.3) front = max(front, lit);
+              }
+            }
+            for (int i = 0; i < ${MAX_ENTRANCES}; i++) {
+              if (i >= entranceCount) break;
+              vec2 d = groundPos.xz - entrances[i].xy;
+              float into = dot(d, entrances[i].zw);
+              float side = d.y * entrances[i].z - d.x * entrances[i].w;
+              if (into > -20.0 && into < ${MERGE + 2}.0 && abs(groundPos.y - entranceColors[i].w) < (into > 0.0 ? 0.2 : 1.5)) {
+                float lit = 1.0 - smoothstep(0.0, 1.5, max(side - entranceSizes[i].y, -side - entranceSizes[i].x) + (into < 0.3 ? 0.0 : 1.5));
+                open = max(open, lit);
+                if (into < 0.3) front = max(front, lit);
+              }
+            }
+            // Inside, the photo is only a backdrop behind the tunnel and the car.
+            // On the way out it is normal ground again, just still dark.
+            if (front < 0.5 && inside) gl_FragDepth = 0.9999 + gl_FragCoord.z * 0.00009;
+            // Mixed the way eyes see it, like the opacity of anything else on the page
+            vec3 seen = pow(max(outgoingLight, 0.0), vec3(1.0 / 2.2));
+            outgoingLight = pow(mix(seen, pow(night, vec3(1.0 / 2.2)), dark * (1.0 - open)), vec3(2.2));`}
           }
           #include <opaque_fragment>`)
     }
@@ -198,6 +390,10 @@ export class TileGround {
     if (t.mesh) {
       this.group.remove(t.mesh)
       t.mesh.geometry.dispose()
+      for (const c of t.mesh.children as THREE.Mesh<THREE.BufferGeometry, THREE.Material>[]) {
+        c.geometry.dispose()
+        c.material.dispose()
+      }
       const map = t.mesh.material.map
       ;(map?.image as ImageBitmap | undefined)?.close()
       map?.dispose()
@@ -221,9 +417,16 @@ export class TileGround {
       map.colorSpace = THREE.SRGBColorSpace
       map.anisotropy = 8
       map.needsUpdate = true
-      t.mesh = new THREE.Mesh(this.geometry(t), this.material(map))
+      const bank = this.bankGrid(t)
+      t.mesh = new THREE.Mesh(this.geometry(t, bank?.grid), this.material(map))
       t.mesh.visible = false
       t.mesh.userData.photo = { x: t.x, z: t.zz, size: t.size, map } satisfies Photo
+      if (bank) this.addBank(t, bank, t.mesh, map)
+      const veil = new THREE.Mesh(t.mesh.geometry, this.material(map, 'veil'))
+      veil.renderOrder = 1.5
+      veil.visible = false
+      t.mesh.userData.veil = veil
+      t.mesh.add(veil)
       this.group.add(t.mesh)
       t.state = 'ready'
     } catch {
@@ -236,16 +439,94 @@ export class TileGround {
     }
   }
 
-  private geometry(t: Tile): THREE.BufferGeometry {
-    const n = Math.max(3, Math.round(t.size / 8))
-    const pos: number[] = [], uv: number[] = [], normal: number[] = [], index: number[] = []
+  private isFine(t: Tile): boolean {
+    return t.size < 120 && this.terrain.sharpIn(t.x, t.zz, t.size)
+  }
+
+  /** The bank on a grid of `n` steps, or null if this tile has none. */
+  private bankGrid(t: Tile): { n: number; grid: (Point | null)[] } | null {
+    if (!this.isFine(t)) return null
+    const n = 2 ** Math.round(Math.log2(t.size))
+    const grid = Array.from({ length: (n + 1) ** 2 }, (_, k): Point | null => {
+      const x = t.x + ((k % (n + 1)) / n) * t.size, z = t.zz + (Math.floor(k / (n + 1)) / n) * t.size
+      const b = this.banks.at(x, z)
+      return b && { x, z, y: b.top * this.lift, rise: b.rise, gap: b.gap }
+    })
+    return grid.some((p) => p && p.rise > HANGS_AT) ? { n, grid } : null
+  }
+
+  /** The ground that hangs over the road at a tunnel mouth, cut off where it gets too low, with a concrete edge. */
+  private addBank(t: Tile, bank: { n: number; grid: (Point | null)[] }, ground: THREE.Mesh, map: THREE.Texture): void {
+    const { n, grid } = bank, { lift } = this
+    const top = { pos: [] as number[], uv: [] as number[] }, lip: number[] = []
+    const mix = (a: Point, b: Point): Point => {
+      const f = (HANGS_AT - a.rise) / (b.rise - a.rise), m = (k: keyof Point) => a[k] + (b[k] - a[k]) * f
+      return { x: m('x'), z: m('z'), y: m('y'), rise: HANGS_AT, gap: m('gap') }
+    }
+    const triangle = (...p: (Point | null)[]) => {
+      if (p.some((q) => !q)) return
+      const kept: Point[] = [], edge: Point[] = []
+      p.forEach((q, i) => {
+        const a = q!, b = p[(i + 1) % 3]!
+        if (a.rise >= HANGS_AT) kept.push(a)
+        if (a.rise >= HANGS_AT !== b.rise >= HANGS_AT) { const c = mix(a, b); kept.push(c); edge.push(c) }
+      })
+      for (let i = 2; i < kept.length; i++) for (const q of [kept[0]!, kept[i - 1]!, kept[i]!]) {
+        top.pos.push(q.x, q.y, q.z)
+        top.uv.push((q.x - t.x) / t.size, 1 - (q.z - t.zz) / t.size)
+      }
+      // Without free space below, the edge lies on the ground and needs no lip.
+      const [a, b] = edge
+      if (a && b && Math.max(a.gap, b.gap) > 1) {
+        const low = (q: Point) => q.y - Math.min(LIP, Math.max(0, q.gap * lift))
+        lip.push(a.x, a.y, a.z, a.x, low(a), a.z, b.x, b.y, b.z, b.x, b.y, b.z, a.x, low(a), a.z, b.x, low(b), b.z)
+      }
+    }
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      const a = j * (n + 1) + i, c = a + n + 1
+      triangle(grid[a]!, grid[c]!, grid[a + 1]!)
+      triangle(grid[a + 1]!, grid[c]!, grid[c + 1]!)
+    }
+    const add = (pos: number[], uv: number[] | null) => {
+      if (!pos.length) return
+      const g = new THREE.BufferGeometry()
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
+      if (uv) g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
+      g.setAttribute('under', new THREE.Float32BufferAttribute(new Float32Array((pos.length / 3) * 2), 2))
+      g.computeVertexNormals()
+      if (uv) {
+        // Same light as the ground around it, or the bank would stand out as a patch.
+        const normal = g.getAttribute('normal')
+        const h = (x: number, z: number) => (this.terrain.bank(x, z) ?? this.terrain.at(x, z)) * lift
+        for (let i = 0; i < normal.count; i++) {
+          const x = pos[i * 3]!, z = pos[i * 3 + 2]!
+          const v = new THREE.Vector3(h(x - 2, z) - h(x + 2, z), 4, h(x, z - 2) - h(x, z + 2)).normalize()
+          normal.setXYZ(i, v.x, v.y, v.z)
+        }
+      }
+      const mesh = new THREE.Mesh(g, this.material(uv ? map : null, 'bank'))
+      mesh.renderOrder = 2
+      ground.add(mesh)
+    }
+    add(top.pos, top.uv)
+    add(lip, null)
+  }
+
+  private geometry(t: Tile, bank?: (Point | null)[]): THREE.BufferGeometry {
+    // Walls at tunnel mouths need more points than hills do. A power of two makes
+    // the points of big and small tiles meet, or there would be gaps in the wall.
+    const fine = this.isFine(t)
+    const n = fine ? 2 ** Math.round(Math.log2(t.size / 2)) : Math.max(3, Math.round(t.size / 8)), r = fine ? 2 : 6
+    const pos: number[] = [], uv: number[] = [], normal: number[] = [], under: number[] = [], index: number[] = []
     const h = (x: number, z: number) => this.terrain.at(x, z) * this.lift
     for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) {
       const x = t.x + (i / n) * t.size, z = t.zz + (j / n) * t.size
       pos.push(x, h(x, z), z)
       uv.push(i / n, 1 - j / n)
-      const v = new THREE.Vector3(h(x - 6, z) - h(x + 6, z), 12, h(x, z - 6) - h(x, z + 6)).normalize()
+      const v = new THREE.Vector3(h(x - r, z) - h(x + r, z), r * 2, h(x, z - r) - h(x, z + r)).normalize()
       normal.push(v.x, v.y, v.z)
+      const b = bank?.[j * 2 * (n * 2 + 1) + i * 2]
+      under.push(b ? Math.min(1, Math.max(0, (b.rise - HANGS_AT + 1.5) / 2)) * Math.min(1, Math.max(0, b.gap - 0.5)) : 0, b ? b.rise - HANGS_AT : -9)
     }
     for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
       const a = j * (n + 1) + i, c = a + n + 1
@@ -255,6 +536,7 @@ export class TileGround {
     g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
     g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
     g.setAttribute('normal', new THREE.Float32BufferAttribute(normal, 3))
+    g.setAttribute('under', new THREE.Float32BufferAttribute(under, 2))
     g.setIndex(index)
     return g
   }

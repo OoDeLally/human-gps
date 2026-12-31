@@ -1,4 +1,5 @@
 import { FLAG, type CityData, type RoadClass } from './format.ts'
+import { Kerbs } from './kerbs.ts'
 import type { Terrain } from './terrain.ts'
 
 export interface Edge {
@@ -10,7 +11,11 @@ export interface Edge {
   oneway: boolean
   tunnel: boolean
   bridge: boolean
+  /** Half width from the lanes alone */
   half: number
+  /** Half width to the left and to the right, up to the real kerbs */
+  sides: [number, number]
+  lanes: number
   /** Speed limit in m/s */
   limit: number
   /** x,z pairs from a to b */
@@ -52,9 +57,37 @@ export function projectOn(pts: Float64Array, cum: Float64Array, x: number, z: nu
   return best
 }
 
+const LANE = 3.3
+/** Half the width of the car. Its side touches the edge of the road, not its centre. */
+export const CAR_HALF = 1.2
+/** From the last lane to the kerb */
+const GUTTER = 0.8
+const SHOULDER = GUTTER - CAR_HALF
+/** How far the middle of the car can get from the middle of the road. The build stores this instead of the lanes. */
+export const halfWidth = (lanes: number) => Math.min(12, Math.max(2, (lanes * LANE) / 2 + SHOULDER))
+const laneCount = (half: number) => Math.max(1, Math.round(((half - SHOULDER) * 2) / LANE))
+/** Shorter tunnels don't change their width on the way, their walls run straight from end to end */
+const SHORT = 80
+/** Streets change their number of lanes over this distance */
+const LANE_TAPER = 15
+/** Branches of a fork take longer, because the map starts them all in the middle of the street */
+const FORK_TAPER = 25
+/** Measured widths change to those of a bridge or tunnel over this distance */
+const KERB_TAPER = 20
+/** How straight a road has to go on to be a branch and not a side street, as a cosine */
+const FORK_AHEAD = 0.75
+/** Distance from the centre line to the outside of the last lane. The rest is margin. */
+export const laneEdge = (lanes: number) => (lanes * LANE) / 2
+/** Where the lines between the lanes are, in metres right of the centre line. */
+export const laneLines = (lanes: number) => Array.from({ length: lanes - 1 }, (_, i) => (i + 1 - lanes / 2) * LANE)
+
 const CELL = 100
 /** Widest strip between two directions that still counts as one street, in metres */
-const TWIN_GAP = 7
+const TWIN_GAP = 12
+/** Road ends are round and up to about this big, in metres */
+const MOUTH_REACH = 18
+/** From 0 to 1 without a kink at either end */
+const ease = (t: number) => { const c = Math.min(1, Math.max(0, t)); return c * c * (3 - 2 * c) }
 const key = (cx: number, cz: number) => cx * 100003 + cz
 
 export class Graph {
@@ -65,8 +98,16 @@ export class Graph {
   readonly byNode: number[][]
   readonly terrain: Terrain
   private readonly grid = new Map<number, number[]>()
+  private readonly kerbs: Kerbs | null
+  private readonly wide: number[] = []
+  /** Nodes at the end of a bridge or tunnel, or right in front of one */
+  private readonly fixed: Uint8Array
+  /** Results of `joint`, four per edge */
+  private readonly joints: { half: number; over: number }[] = []
+  /** Tunnel mouths by node, with the direction into the tunnel */
+  private readonly mouths = new Map<number, { x: number; z: number; nx: number; nz: number }[]>()
 
-  constructor(data: Pick<CityData, 'names' | 'nodes' | 'nodeHeights' | 'edges'>, terrain: Terrain) {
+  constructor(data: Pick<CityData, 'names' | 'nodes' | 'nodeHeights' | 'edges' | 'sides'>, terrain: Terrain, kerbs?: Uint8Array) {
     this.terrain = terrain
     const n = data.nodes.length / 2
     this.nodeX = Float64Array.from({ length: n }, (_, i) => data.nodes[i * 2]! / 10)
@@ -91,6 +132,8 @@ export class Graph {
         tunnel: !!(flags & FLAG.tunnel),
         bridge: !!(flags & FLAG.bridge),
         half: half / 10,
+        sides: [(data.sides?.[id * 2] ?? half) / 10, (data.sides?.[id * 2 + 1] ?? half) / 10],
+        lanes: laneCount(half / 10),
         limit: kmh / 3.6,
         len: cum[cum.length - 1]!,
         twins: [],
@@ -110,7 +153,16 @@ export class Graph {
         else this.grid.set(k, [e.id])
       }
     }
+    this.findMouths()
+    this.fixed = Uint8Array.from(this.byNode, (ids, n) => Number(this.mouths.has(n) || ids.some((id) => this.edges[id]!.bridge || this.edges[id]!.tunnel)))
+    this.kerbs = kerbs ? new Kerbs(this.edges.map((e) => e.len), n, kerbs) : null
     for (const e of this.edges) this.findTwins(e)
+    // A long piece can miss a short one next to it, so pairs count from both sides.
+    // On normal streets not when it is much longer, because most of it has no other half.
+    for (const e of this.edges) for (const id of e.twins) {
+      const o = this.edges[id]!
+      if (!o.twins.includes(e.id) && (e.bridge || e.tunnel || o.len < e.len * 2)) o.twins.push(e.id)
+    }
   }
 
   pointAt(e: Edge, along: number): { x: number; z: number; tx: number; tz: number } {
@@ -125,47 +177,231 @@ export class Graph {
 
   /** Real road surface height. Bridges and tunnels run straight between their ends. */
   heightOn(e: Edge, along: number, x: number, z: number): number {
-    if (!e.bridge && !e.tunnel) return this.terrain.at(x, z)
+    if (!e.bridge && !e.tunnel) {
+      // The ground right beside a mouth can belong to a road above. Stay on our own level.
+      const h = this.terrain.at(x, z), n = along < e.len / 2 ? e.a : e.b, d = Math.min(along, e.len - along)
+      return d < 8 && this.isMouth(n) ? Math.min(h, this.nodeH[n]! + 1 + d * 0.15) : h
+    }
     const t = e.len ? Math.min(1, Math.max(0, along / e.len)) : 0
     return this.nodeH[e.a]! * (1 - t) + this.nodeH[e.b]! * t
   }
 
-  /** Drivable half width. Junctions are roomier, so corners can be cut like in real life. */
+  /**
+   * Whether a spot lies behind a tunnel mouth and only belongs to this road
+   * because road ends are round. The ground there is on top of the tunnel, so
+   * a normal road must not reach it.
+   */
+  pastMouth(e: Edge, p: Projected, x: number, z: number): boolean {
+    if (e.tunnel || e.bridge) return false
+    const atEnd = p.along > e.len - 0.01
+    if (!atEnd && p.along > 0.01) return false
+    return !!this.mouths.get(atEnd ? e.b : e.a)?.some((m) => (x - m.x) * m.nx + (z - m.z) * m.nz > 0.01)
+  }
+
+  /** Lists every tunnel mouth at the nodes in front of it. Short pieces mean that can be several. */
+  private findMouths(): void {
+    this.byNode.forEach((ids, node) => {
+      const all = ids.map((id) => this.edges[id]!)
+      if (!all.some((e) => !e.tunnel && !e.bridge)) return
+      let nx = 0, nz = 0
+      for (const e of all) if (e.tunnel) {
+        const p = this.pointAt(e, e.a === node ? 0 : e.len), s = e.a === node ? 1 : -1
+        nx += p.tx * s; nz += p.tz * s
+      }
+      const l = Math.hypot(nx, nz)
+      if (l < 0.1) return
+      const m = { x: this.nodeX[node]!, z: this.nodeZ[node]!, nx: nx / l, nz: nz / l }
+      const far = new Map([[node, 0]])
+      for (const [n, d] of far) {
+        // A road that already ends behind the mouth runs past the tunnel, not into it.
+        if ((this.nodeX[n]! - m.x) * m.nx + (this.nodeZ[n]! - m.z) * m.nz > 0.01) continue
+        const list = this.mouths.get(n)
+        if (list) list.push(m)
+        else this.mouths.set(n, [m])
+        for (const id of this.byNode[n]!) {
+          const e = this.edges[id]!, o = e.a === n ? e.b : e.a
+          if (!e.tunnel && !e.bridge && !far.has(o) && d + e.len < MOUTH_REACH) far.set(o, d + e.len)
+        }
+      }
+    })
+  }
+
+  /** Direction of a road seen from the node at one of its ends */
+  private leaving(e: Edge, n: number): { x: number; z: number } {
+    const p = this.pointAt(e, n === e.a ? 0 : e.len), s = n === e.a ? 1 : -1
+    return { x: p.tx * s, z: p.tz * s }
+  }
+
+  /** Roads that carry on where this one ends, when it splits into several. From left to right, driving into the fork. */
+  private branches(e: Edge, n: number): Edge[] {
+    // Roads in front of a tunnel already get extra room, see `width`.
+    if (this.mouths.has(n)) return []
+    const d = this.leaving(e, n)
+    const on = this.byNode[n]!.filter((id) => id !== e.id).map((id) => {
+      const o = this.edges[id]!, v = this.leaving(o, n)
+      return { o, ahead: -(v.x * d.x + v.z * d.z), right: d.z * v.x - d.x * v.z }
+    }).filter((v) => v.ahead > FORK_AHEAD)
+    return on.length < 2 ? [] : on.sort((a, b) => a.right - b.right).map((v) => v.o)
+  }
+
+  /** Half width at the end of a street, and the distance over which it gets there */
+  private joint(e: Edge, n: number, side: number): { half: number; over: number } {
+    const slot = e.id * 4 + (n === e.a ? 0 : 2) + (side < 0 ? 0 : 1)
+    return this.joints[slot] ??= this.findJoint(e, n, side)
+  }
+
+  private findJoint(e: Edge, n: number, side: number): { half: number; over: number } {
+    const own = e.sides[side < 0 ? 0 : 1]
+    const others = this.byNode[n]!.filter((id) => id !== e.id).map((id) => this.edges[id]!)
+    if (!others.length || others.some((o) => o.bridge || o.tunnel)) return { half: own, over: LANE_TAPER }
+    if (others.length === 1) {
+      // It goes on with another width, so both meet halfway.
+      // Left stays left, unless the map draws the two pieces in opposite directions.
+      const o = others[0]!, turned = (e.a === n) === (o.a === n)
+      return { half: (own + o.sides[side < 0 !== turned ? 0 : 1]) / 2, over: LANE_TAPER }
+    }
+    // Where a wide street splits, the outer branches start at its kerbs.
+    const right = side > 0 === (n === e.a)
+    for (const trunk of others) {
+      const list = this.branches(trunk, n)
+      if (list.at(right ? -1 : 0) !== e) continue
+      const kerb = trunk.sides[right === (trunk.b === n) ? 1 : 0]
+      if (kerb > own) return { half: Math.min(kerb, this.across(list)), over: FORK_TAPER }
+    }
+    // The round end of a wide street must not stick out on the far side of a narrow one.
+    return { half: Math.min(own, Math.max(this.across(this.branches(e, n)), ...others.flatMap((o) => o.sides))), over: LANE_TAPER }
+  }
+
+  /** Half width of several roads side by side */
+  private across(roads: Edge[]): number {
+    return roads.reduce((sum, o) => sum + (o.sides[0] + o.sides[1]) / 2 + CAR_HALF, 0) - CAR_HALF
+  }
+
+  private isMouth(n: number): boolean {
+    return !!this.mouths.get(n)?.some((m) => m.x === this.nodeX[n] && m.z === this.nodeZ[n])
+  }
+
+  /** Drivable half width. The round kerbs at corners come on top, see `roadOutline`. */
   room(e: Edge, along: number, side: number): number {
-    const half = e.half + (side === e.extra.side ? e.extra.by : 0)
-    const n = along < e.len / 2 ? e.a : e.b
+    if (e.tunnel && e.len < SHORT && this.isMouth(e.a) && this.isMouth(e.b)) {
+      const t = Math.min(1, Math.max(0, along / e.len))
+      return this.width(e, 0, side) * (1 - t) + this.width(e, e.len, side) * t
+    }
+    const guess = () => this.width(e, along, side), real = this.kerbs?.beside(e.id, along / e.len, side, true) ?? null
+    if (real === null || e.bridge || e.tunnel) return guess()
+    const k = this.trust(e, along)
+    return k === 1 ? real : guess() * (1 - k) + real * k
+  }
+
+  /** Bridges and tunnels keep their own widths, so streets go over to those in front of them. From 0 to 1, for the measured kerb. */
+  private trust(e: Edge, along: number): number {
+    return Math.min(this.fixed[e.a] ? ease((along - 3) / KERB_TAPER) : 1, this.fixed[e.b] ? ease((e.len - along - 3) / KERB_TAPER) : 1)
+  }
+
+  /** No spot of this road is further from its line than this. */
+  widest(e: Edge): number {
+    return this.wide[e.id] ||= Math.max(...[0, 0.5, 1].flatMap((t) => [this.width(e, e.len * t, -1), this.width(e, e.len * t, 1)]),
+      this.kerbs && !e.bridge && !e.tunnel ? this.kerbs.widest(e.id, e.a, e.b) : 0)
+  }
+
+  /** Whether the kerbs here are measured, and not guessed from the lanes */
+  measured(e: Edge, along: number): boolean {
+    return !e.bridge && !e.tunnel && this.trust(e, along) > 0.5 && !!this.kerbs?.beside(e.id, along / e.len, 1, true)
+  }
+
+  /** How far the middle of the car can get from the road line, on the way to one spot. `p` is that spot on the line. */
+  reach(e: Edge, p: Projected, x: number, z: number): number {
+    return this.beyond(e, p, x, z, true) ?? this.room(e, p.along, p.side)
+  }
+
+  /** The same up to the kerb itself */
+  kerb(e: Edge, p: Projected, x: number, z: number): number {
+    const end = this.beyond(e, p, x, z, false)
+    if (end !== null) return end
+    const real = this.kerbs?.beside(e.id, p.along / e.len, p.side, false) ?? null, k = real === null || e.bridge || e.tunnel ? 0 : this.trust(e, p.along)
+    return k === 1 ? real! : (this.room(e, p.along, p.side) + CAR_HALF) * (1 - k) + (real ?? 0) * k
+  }
+
+  /** Past the end of a road only what was measured around the node counts. */
+  private beyond(e: Edge, p: Projected, x: number, z: number, car: boolean): number | null {
+    if (!this.kerbs || e.bridge || e.tunnel || (p.along > 0.01 && p.along < e.len - 0.01)) return null
+    const n = p.along > 0.01 ? e.b : e.a
+    return this.fixed[n] ? null : this.kerbs.around(n, x - p.x, z - p.z, car)
+  }
+
+  private width(e: Edge, along: number, side: number): number {
+    const own = e.sides[side < 0 ? 0 : 1]
+    let half = own + (side === e.extra.side ? e.extra.by : 0)
+    const n = along < e.len / 2 ? e.a : e.b, end = Math.min(along, e.len - along)
+    const hard = e.bridge || e.tunnel
+    if (!hard) {
+      const to = this.joint(e, n, side)
+      half += (to.half - own) * ease(1 - end / Math.min(to.over, e.len / 2))
+    }
     if (this.byNode[n]!.length < 3) return half
-    // Bridges and tunnels have hard walls right up to the corner.
-    return half + (e.bridge || e.tunnel ? 2.5 : 6) * Math.max(0, 1 - Math.min(along, e.len - along) / 18)
+    // Bridges and tunnels have hard walls right up to the corner, and so have the streets in front of a tunnel.
+    return half + (hard || this.mouths.has(n) ? 2.5 : 0) * ease(1 - end / 18)
   }
 
   /**
    * Finds the other half of a two-way street that is mapped as two one-way
-   * lines, for example around tram tracks. Big roads and bridges have a real
-   * barrier in between, so they stay apart.
+   * lines, for example around tram tracks or on a bridge. Main highways keep
+   * their barrier, except on bridges and in tunnels.
    */
   private findTwins(e: Edge): void {
-    if (!e.oneway || !e.name || e.tunnel || e.bridge || e.cls === 0) return
+    if (!e.oneway || !e.name) return
     const gaps: { side: number; d: number }[] = []
-    const found = new Set<number>()
+    const found = new Set<number>(), apart = new Set<number>()
     for (const t of [0.15, 0.4, 0.6, 0.85]) {
       const p = this.pointAt(e, e.len * t)
       let best: { side: number; d: number; id: number } | null = null
       for (const o of this.near(p.x, p.z, 30)) {
-        if (o === e || o.name !== e.name || !o.oneway || o.tunnel || o.bridge) continue
+        if (o === e || o.name !== e.name || !o.oneway || !this.canPair(e, o)) continue
         const q = this.project(o, p.x, p.z)
-        if (q.tx * p.tx + q.tz * p.tz > -0.9 || q.d - e.half - o.half > TWIN_GAP || q.d < 1) continue
+        if (q.tx * p.tx + q.tz * p.tz > -0.9 || this.gap(e, o, q.d) > TWIN_GAP || q.d < 1) continue
         // It has to run alongside, not start somewhere further on.
         if (Math.abs((q.x - p.x) * p.tx + (q.z - p.z) * p.tz) > q.d * 0.4) continue
+        // Two decks or tubes on top of each other are not one street.
+        if ((e.bridge || e.tunnel || o.bridge)
+          && Math.abs(this.heightOn(o, q.along, q.x, q.z) - this.heightOn(e, e.len * t, p.x, p.z))  > 1.5) {
+          apart.add(o.id)
+          continue
+        }
         found.add(o.id)
         if (!best || q.d < best.d) best = { side: p.tx * (q.z - p.z) - p.tz * (q.x - p.x) < 0 ? -1 : 1, d: q.d, id: o.id }
       }
       if (best) gaps.push(best)
     }
+    if ([...apart].some((id) => found.has(id))) return
     if (gaps.length < 2 || gaps.some((x) => x.side !== gaps[0]!.side)) return
     e.twins = [...found]
     // Both halves stretch to just past the middle.
-    e.extra = { side: gaps[0]!.side, by: Math.max(0, Math.max(...gaps.map((x) => x.d)) / 2 + 0.6 - e.half) }
+    e.extra = { side: gaps[0]!.side, by: Math.max(0, Math.max(...gaps.map((x) => x.d)) / 2 + 0.6 - e.sides[gaps[0]!.side < 0 ? 0 : 1]) }
+  }
+
+  /** Halfway to the opposite direction of the same street, as an offset to the right. Null where it runs alone. */
+  middle(e: Edge, along: number): { offset: number; other: Edge; at: Projected } | null {
+    const p = this.pointAt(e, along)
+    let best: { offset: number; other: Edge; at: Projected } | null = null, d = Infinity
+    for (const id of e.twins) {
+      const other = this.edges[id]!, at = this.project(other, p.x, p.z)
+      if (at.d >= d || this.gap(e, other, at.d) > TWIN_GAP || at.along < 0.01 || at.along > other.len - 0.01) continue
+      d = at.d
+      best = { offset: ((at.x - p.x) * -p.tz + (at.z - p.z) * p.tx) / 2, other, at }
+    }
+    return best
+  }
+
+  /** Strip between two directions */
+  private gap(e: Edge, o: Edge, distance: number): number {
+    return distance - e.half - o.half
+  }
+
+  private canPair(e: Edge, o: Edge): boolean {
+    if (e.tunnel || o.tunnel) return e.tunnel && o.tunnel
+    if (e.bridge && o.bridge) return true
+    // The two halves of a bridge rarely start at the same spot, so one can lie beside normal road.
+    return e.cls !== 0 && o.cls !== 0
   }
 
   project(e: Edge, x: number, z: number): Projected {

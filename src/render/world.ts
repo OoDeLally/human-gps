@@ -1,10 +1,14 @@
 import * as THREE from 'three'
 import type { CityConfig } from '../cities/types.ts'
 import { WORLD_SPEED, type Drive } from '../core/drive.ts'
+import type { Footbridge } from '../core/format.ts'
 import type { Projection } from '../core/geo.ts'
 import type { Graph } from '../core/graph.ts'
-import { openness, tunnelOf, type Portal, type Tunnel } from '../core/portals.ts'
+import { openness, tunnelOf, type Mouth, type Portal, type Tunnel } from '../core/portals.ts'
 import { makeCar } from './car.ts'
+import { Entrances } from './entrances.ts'
+import { Footbridges } from './footbridges.ts'
+import { photoLoader, RoadColors } from './road-colors.ts'
 import { RoadWalls } from './road-walls.ts'
 import { NoEntrySigns, StreetSigns } from './signs.ts'
 import { SkidMarks } from './skid-marks.ts'
@@ -30,6 +34,8 @@ export class World {
   private readonly walls: RoadWalls
   private readonly skids = new SkidMarks()
   private readonly structures: Structures
+  private readonly entrances: Entrances
+  private readonly footbridges: Footbridges
   private readonly taxi = makeCar('taxi')
   private readonly police = makeCar('police')
   private readonly arrow: THREE.Mesh
@@ -45,18 +51,23 @@ export class World {
   private roll = 0
   private spin = 0
   private fresh = true
+  /** 0 out in the open, 1 in a tunnel, and in between for a moment after a change */
+  private dark = 0
   private hintBearing: number | null = null
 
-  constructor(canvas: HTMLCanvasElement, city: CityConfig, graph: Graph, proj: Projection) {
+  constructor(canvas: HTMLCanvasElement, city: CityConfig, graph: Graph, proj: Projection, footbridges: Footbridge[]) {
     this.lift = city.exaggeration
     this.graph = graph
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true })
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, stencil: true })
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2))
     this.ground = new TileGround(proj, graph.terrain, city.imagery.url, city.imagery.maxZoom, this.lift)
     this.signs = new StreetSigns(graph, this.lift)
     this.noEntry = new NoEntrySigns(graph, this.lift)
-    this.walls = new RoadWalls(graph, this.lift)
-    this.structures = new Structures(graph, this.lift)
+    this.walls = new RoadWalls(this.lift)
+    const colors = new RoadColors(graph, proj, photoLoader(city.imagery.url))
+    this.structures = new Structures(graph, this.lift, colors)
+    this.entrances = new Entrances(graph, this.lift, colors, this.structures)
+    this.footbridges = new Footbridges(footbridges, graph, proj, this.lift, photoLoader(city.imagery.url), city.imagery.maxZoom, this.ground.car)
 
     // Flat ground ends up at the photo's own brightness. Slopes get lighter or darker.
     const sun = new THREE.DirectionalLight(0xffffff, Math.PI * 0.62)
@@ -81,7 +92,7 @@ export class World {
     )
     this.goal.visible = false
     this.police.root.visible = false
-    this.scene.add(this.ground.group, this.signs.group, this.noEntry.group, this.structures.group, this.walls.mesh, this.skids.mesh, this.taxi.root, this.police.root, this.arrow, this.goal)
+    this.scene.add(this.ground.group, this.signs.group, this.noEntry.group, this.structures.group, this.entrances.group, this.footbridges.group, this.walls.mesh, this.skids.mesh, this.taxi.root, this.police.root, this.arrow, this.goal)
     this.resize()
     addEventListener('resize', () => this.resize())
   }
@@ -127,6 +138,7 @@ export class World {
     const side = (o: number) => this.graph.heightOn(d.edge, d.along, d.x + sx * o, d.z + sz * o)
     const bank = Math.atan(((side(1.5) - side(-1.5)) / 3) * this.lift)
     this.roll += (bank + steer * Math.min(1, Math.abs(d.speed) / 18) * 0.05 - this.roll) * ease(6)
+    this.dark += ((d.edge.tunnel ? 1 : 0) - this.dark) * ease(7)
     this.fresh = false
 
     const t = this.taxi
@@ -134,7 +146,7 @@ export class World {
     t.root.rotation.set(this.pitch, -d.heading, this.roll)
     this.spin -= (d.speed * WORLD_SPEED * dt) / 0.42
     for (const w of t.wheels) w.rotation.x = this.spin
-    for (const f of t.front) f.rotation.y = -steer * 0.45
+    for (const f of t.front) f.rotation.y = -d.wheelAngle
     t.brakes.color.setHex(braking ? 0xff2a1f : 0x7a1414)
 
     const fx = Math.sin(this.yaw), fz = -Math.cos(this.yaw)
@@ -147,8 +159,12 @@ export class World {
       this.tunnel = tunnel ? tunnelOf(this.graph, d.edge) : null
     }
     this.portals = this.tunnel ? this.cutGround(this.tunnel, d) : null
-    if (!this.tunnel) this.ground.tunnel(null)
-    this.sky.lerp(tunnel ? DARK : SKY, 0.12)
+    // After a tunnel, its dark part stays where it was until it has faded out.
+    if (!this.tunnel && this.dark < 0.01) this.ground.tunnel(null)
+    this.ground.entrances(this.entrances.update(d.x, d.z, tunnel), !tunnel)
+    this.ground.carAt(d.x, this.y, d.z)
+    this.sky.lerpColors(SKY, DARK, 1 - (1 - this.dark) ** 2.2)
+    this.ground.fade(this.dark, DARK, tunnel)
     this.fog.color.copy(this.sky)
 
     // Look further ahead at speed, so the photo is sharp before the car gets there.
@@ -162,7 +178,11 @@ export class World {
     this.noEntry.filter(outside)
     this.walls.update(d, this.y)
     this.skids.update(d.skidding, d.x, this.y, d.z, d.heading)
-    this.structures.update(d.x, d.z, d.y, d.edge, this.ground.photos())
+    const photos = this.ground.photos()
+    this.structures.update(d.x, d.z, d.y, d.edge, photos)
+    this.structures.fill(d.border, d.edge.tunnel)
+    // They fade with the photo when the car goes into a tunnel.
+    this.ground.patch(this.footbridges.update(d.x, d.z, 1 - this.dark, photos))
 
     this.arrow.visible = this.hintBearing !== null
     if (this.hintBearing !== null) {
@@ -176,7 +196,7 @@ export class World {
   }
 
   /** Shows the ground beyond the tunnel mouths and returns the mouths in use. */
-  private cutGround(t: Tunnel, d: Drive): Portal[] {
+  private cutGround(t: Tunnel, d: Drive): Mouth[] {
     const far = (p: { x: number; z: number }) => Math.hypot(p.x - d.x, p.z - d.z)
     // A mouth of another branch can open towards the car. That view is inside our hill.
     const portals = t.portals.filter((p) => openness([p], d.x, d.z) === 0).sort((a, b) => far(a) - far(b))

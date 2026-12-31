@@ -8,7 +8,7 @@ import { arrived, randomTrip, score, type Level } from '../src/core/trips.ts'
 
 const data = JSON.parse(readFileSync('public/cities/prague/city.json', 'utf8')) as CityData
 const bin = readFileSync('public/cities/prague/heights.bin')
-export const g = new Graph(data, new Terrain(data.heights, new Int16Array(bin.buffer.slice(bin.byteOffset, bin.byteOffset + bin.byteLength))))
+export const g = new Graph(data, new Terrain(data.heights, new Int16Array(bin.buffer.slice(bin.byteOffset, bin.byteOffset + bin.byteLength))), readFileSync('public/cities/prague/kerbs.bin'))
 
 function seeded(seed: number) {
   return () => {
@@ -38,6 +38,16 @@ export function botTrips(shard: number, shards: number, total = 150) {
       for (let k = 0; k < n; k++) line.push([path[q]! + (dx * k) / n, path[q + 1]! + (dz * k) / n])
     }
     line.push([path.at(-2)!, path.at(-1)!])
+    // The route to a street ends at its corner. Turn in, because only that counts.
+    if (trip.street) {
+      const [x, z] = line.at(-1)!
+      const e = g.near(x, z, 5).filter((o) => o.name === trip.street && o.len > 10)
+        .map((o) => ({ o, p: g.project(o, x, z) })).filter(({ o, p }) => p.d < 4 && !(o.oneway && p.along > o.len / 2))[0]
+      if (e) for (let s = 2; s <= Math.min(20, e.o.len); s += 2) {
+        const p = g.pointAt(e.o, e.p.along < e.o.len / 2 ? e.p.along + s : e.p.along - s)
+        line.push([p.x, p.z])
+      }
+    }
     const bearing = (k: number) => {
       const p = line[Math.min(line.length - 1, k)]!
       return wrapAngle(Math.atan2(p[0] - d.x, -(p[1] - d.z)) - d.heading)

@@ -15,17 +15,20 @@ npm run dev
 
 These only exist in the dev server.
 
-Press ~ (the key left of 1) for switches, such as driving the wrong way without the police. They stay on after a reload, and a badge shows which ones are active. New ones go in `OPTIONS` in `src/debug/menu.ts`.
+Press ~ (the key left of 1) for the debug menu. Up and down walk through it, Escape closes it.
 
-Press T for a list of saved spots. Pick one to jump there, or type a name to save the spot the car is at. The list is `debug/locations.json`, which belongs in git.
+- **Switches**, such as driving the wrong way without the police, or resuming the same trip after a page reload. They stay on after a reload, and a badge shows which ones are active. New ones go in `OPTIONS` in `src/debug/menu.ts`.
+- **Teleport**, a list of saved spots. Pick one to jump there, or type a name to save the spot the car is at. The list is `debug/locations.json`, which belongs in git.
 
 ## Rules
 
 - **Controls:** arrows or WASD, Space for the hand brake, M to mute. Nothing steers for you. The camera turns with the car and its zoom is locked, because zooming out would be a map.
 - **Speed:** the top speed is the real speed limit, but the car covers ground twice as fast as the dial says (`WORLD_SPEED`). Slopes change the acceleration. A climb costs some speed at first, then the car recovers to the limit.
-- **Road edges:** a faint glass wall marks what you can bump into. It turns orange when you get close.
+- **Steering:** the car only turns while it rolls, along the arc its front wheels point at. The turning circle is about 11 m, and wider at speed.
+- **Road edges:** a white glow marks what you can bump into. It fades out away from the road, and gets stronger when you get close. It follows the real kerbs from the city's technical survey: the build measures the distance to them every 2 m along both sides of every road, and all around each junction (`scripts/measure-kerbs.ts`, `src/core/kerbs.ts`). About 1% of the streets are not in the survey. There the kerb is estimated from mapped kerbs, pavements, parking and lanes (`scripts/road-sides.ts`). Bridges and tunnels go by their lanes. The edge is a smooth line along all that (`src/core/border.ts`). The car stops at that same curve.
+- **Wrong lane:** use any lane you like on a two-way street, bridge or tunnel, also where the map splits it into two one-way lines up to 7 m apart.
 - **One-way streets:** you can enter them the wrong way, but a police car stops you and puts you back before the turn (-100).
-- **U-turns and reversing:** fine on any two-way street, including streets that the map splits into two one-way lines up to 7 m apart. Main highways and bridges keep their barrier.
+- **U-turns and reversing:** fine wherever you can use both lanes. Main highways keep their barrier outside of bridges and tunnels.
 - **Hints:** standing still for 3 seconds shows the direction and distance for 3 seconds (-50).
 - **Score:** up to 700 for distance against the best route, up to 300 for time.
 
@@ -35,16 +38,20 @@ Press T for a list of saved spots. Pick one to jump there, or type a name to sav
 
 | Data | Source | Licence |
 |---|---|---|
-| Roads, names, places | OpenStreetMap | ODbL |
+| Roads, pavements, names, places | OpenStreetMap | ODbL |
+| Kerbs | Digital Technical Map of Czechia (DMVS), CUZK and the City of Prague | public, no conditions |
 | Terrain | CUZK DMR 5G | CC BY 4.0 |
 | Aerial photos | CUZK Ortofoto, streamed live | CC BY 4.0 |
 | Engine | "The Dyno Sessions: 190E" by Chippy569 on Freesound | CC0 |
+
+The terrain grid has a point every 8 m, which turns the wall above a tunnel into a ramp. So the build loads the ground around tunnel mouths again at 2 m, and cuts the road in at the level it has further out (`scripts/tunnel-mouths.ts`). The ground from before that cut is kept too: it is drawn as a bank hanging over the road (`src/core/banks.ts`), and has no effect on driving. The scan is noisy there, so the edge of a bank and its height are smooth curves fitted to the data (`src/core/smooth.ts`).
 
 ## Known gaps
 
 - Photo tiles come straight from the CUZK server. Host them ourselves before any public launch.
 - Signed turn bans are not in the road graph. The best route avoids U-turns but may use a banned left turn.
-- The photo is flat, so buildings have no height. Tunnels are drawn as plain roads, bridges reuse the photo below them.
+- Footbridges are listed by hand in the city config (`src/cities/prague.ts`), because the map rarely knows their shape. The build finds the height of both ends, and `src/render/footbridges.ts` draws the deck and repaints the road below it. They are only for show.
+- The photo is flat, so buildings have no height. Tunnels are drawn as plain roads. The road takes its colour from the photo in front of each mouth. Tunnels and bridges fade in over a few metres, so they merge with the photo. Inside a tunnel the photo stays faintly visible at ground level, at 5% around the road and 10% above it. Their entrance is the real bank above the road, or a simple concrete frame where the terrain has none, bridges reuse the photo below them.
 - Desktop only for now.
 
 ## City borders

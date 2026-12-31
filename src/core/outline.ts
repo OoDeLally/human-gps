@@ -1,16 +1,21 @@
-import type { Edge, Graph } from './graph.ts'
+import { CAR_HALF, type Edge, type Graph } from './graph.ts'
 
-/** Half the width of the car. The outline is where its side touches, not its centre. */
-export const CAR_HALF = 1.2
+export { CAR_HALF }
 const CELL = 1.25
+/** Radius of the kerb where two streets meet */
+const KERB = 6
 /** Distances are only needed close to the edge, so they are capped here. */
-const CAP = 3
+const CAP = KERB
 
 export interface Outline {
   /** x, y, z, x, y, z per piece. Neighbouring pieces share their end points exactly. */
   segments: number[]
   /** x, z pointing away from the road, for every end point in `segments` */
   outward: number[]
+  /** Metres past the plain widths of the roads, without round kerbs. Negative on the road. */
+  past(x: number, z: number): number
+  /** Whether the kerb here is measured */
+  exact(x: number, z: number): boolean
 }
 
 /**
@@ -25,9 +30,11 @@ export function roadOutline(g: Graph, roads: Edge[], cx: number, cz: number, rad
   const n = Math.ceil((2 * radius) / CELL) + 1
   const dist = new Float32Array(n * n).fill(CAP)
   const height = new Float32Array(n * n).fill(NaN)
+  const plain = new Float32Array(n * n).fill(CAP), toX = new Float32Array(n * n), toZ = new Float32Array(n * n)
+  const hard = new Uint8Array(n * n), exact = new Uint8Array(n * n)
 
   for (const e of roads) {
-    const pad = Math.max(g.room(e, 0, -1), g.room(e, 0, 1), g.room(e, e.len, -1), g.room(e, e.len, 1)) + CAR_HALF + CAP
+    const pad = g.widest(e) + CAR_HALF + CAP
     let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity
     for (let i = 0; i < e.pts.length; i += 2) {
       x0 = Math.min(x0, e.pts[i]!); x1 = Math.max(x1, e.pts[i]!)
@@ -38,12 +45,18 @@ export function roadOutline(g: Graph, roads: Edge[], cx: number, cz: number, rad
     for (let j = b0; j <= b1; j++) for (let i = a0; i <= a1; i++) {
       const x = (i + i0) * CELL, z = (j + j0) * CELL
       const p = g.project(e, x, z)
-      const f = p.d - g.room(e, p.along, p.side) - CAR_HALF
-      if (f >= CAP) continue
+      const f = p.d - g.kerb(e, p, x, z)
+      if (f >= CAP || g.pastMouth(e, p, x, z)) continue
       const k = j * n + i
       const y = e.bridge || e.tunnel ? g.heightOn(e, p.along, p.x, p.z) : g.terrain.at(x, z)
       if (!Number.isNaN(height[k]!) && Math.abs(height[k]! - y) > 5) continue
-      if (f < dist[k]!) { dist[k] = f; height[k] = y }
+      const ox = (x - p.x) / (p.d || 1), oz = (z - p.z) / (p.d || 1), real = g.measured(e, p.along) ? 1 : 0, wall = e.bridge || e.tunnel || real ? 1 : 0
+      const before = plain[k]!
+      // Round kerbs between streets that cross, where nobody measured them. Pieces of the same street face the same way and get none.
+      const r = wall || hard[k] || before >= CAP ? 0 : KERB * (1 - Math.abs(ox * toX[k]! + oz * toZ[k]!))
+      const round = r > 0.01 ? Math.max(r, Math.min(before, f)) - Math.hypot(Math.max(0, r - before), Math.max(0, r - f)) : CAP
+      dist[k] = Math.min(dist[k]!, f, round)
+      if (f < before) { plain[k] = f; height[k] = y; toX[k] = ox; toZ[k] = oz; hard[k] = wall; exact[k] = real }
     }
   }
 
@@ -76,5 +89,11 @@ export function roadOutline(g: Graph, roads: Edge[], cx: number, cz: number, rad
       cross(p[0], p[1], q[0], q[1])
     }
   }
-  return { segments, outward }
+  const past = (x: number, z: number) => {
+    const u = Math.min(n - 1.001, Math.max(0, x / CELL - i0)), v = Math.min(n - 1.001, Math.max(0, z / CELL - j0))
+    const a = Math.floor(u), b = Math.floor(v), k = b * n + a, s = u - a, t = v - b
+    return (plain[k]! * (1 - s) + plain[k + 1]! * s) * (1 - t) + (plain[k + n]! * (1 - s) + plain[k + n + 1]! * s) * t
+  }
+  const clamp = (v: number) => Math.min(n - 1, Math.max(0, Math.round(v)))
+  return { segments, outward, past, exact: (x, z) => !!exact[clamp(z / CELL - j0) * n + clamp(x / CELL - i0)] }
 }
