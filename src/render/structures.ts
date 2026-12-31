@@ -14,6 +14,12 @@ export const MERGE = 8
 const MERGE_INSIDE = 4
 /** Thickness of a bridge deck in metres */
 const SLAB = 1.2
+/** A bridge up to this high above dry ground stands on a wall, in metres. The photo on the ground shows the bridge again, and the wall hides that. */
+const LOW = 5
+/** The wall has the colours that the photo shows this far outside of the lanes, where the parapet is */
+const PARAPET = 0.4
+/** An edge is open where another road reaches this far past it. Less is only a difference between two measurements. */
+const OPEN = 0.6
 /** How far the filling below the tunnel road reaches in from the edge */
 const FILL = 6
 
@@ -80,7 +86,7 @@ export function isUnder(g: Graph, bridge: Edge, on: Edge, x: number, z: number, 
   // car is below it and the two are not connected, it is that road. The two
   // directions of a street count as one, or half a bridge would vanish at its end.
   if (over <= -1 || on.bridge || p.along < 1 || p.along > bridge.len - 1) return false
-  if (p.d > g.room(bridge, p.along, p.side) + CAR_HALF + NEAR_DECK) return false
+  if (p.d > g.brink(bridge, p.along, p.side) + NEAR_DECK) return false
   const nodes = (e: Edge) => [e, ...e.twins.map((id) => g.edges[id]!)].flatMap((o) => [o.a, o.b])
   const own = nodes(on)
   return !nodes(bridge).some((n) => own.includes(n))
@@ -206,7 +212,8 @@ export class Structures {
     const deck = new Shape(), solid = new Shape()
     const surface = e.tunnel ? solid : deck
     const joined = (n: number) => this.g.byNode[n]!.length >= 3
-    const steps = Math.max(2, Math.ceil(e.len / 4))
+    const steps = Math.max(2, Math.ceil(e.len / (e.bridge ? 2 : 4)))
+    const widest = [this.widest(e, -1), this.widest(e, 1)] as const
     let last: number[] | null = null
     for (let i = 0; i <= steps; i++) {
       const s = (i / steps) * e.len
@@ -214,7 +221,7 @@ export class Structures {
       const heightAt = (o: number) => this.g.heightOn(e, s, p.x - p.tz * o, p.z + p.tx * o) * this.lift + 0.08
       const y = heightAt(0)
       // The deck ends exactly where the car is stopped.
-      const l = -this.g.room(e, s, -1) - CAR_HALF, r = this.g.room(e, s, 1) + CAR_HALF
+      const l = -Math.min(widest[0], this.g.brink(e, s, -1)), r = Math.min(widest[1], this.g.brink(e, s, 1))
       // Rails sink away at junctions to keep them open.
       const up = 0.7 * Math.min(1, joined(e.a) ? s / 18 : 1, joined(e.b) ? (e.len - s) / 18 : 1)
       // No rail where another road opens up, for example at a fork.
@@ -235,6 +242,12 @@ export class Structures {
         now.push(at(solid, l + lOut, yl + lUp, side), at(solid, l + lOut, yl + low, side), at(solid, r + rOut, yr + rUp, side), at(solid, r + rOut, yr + low, side), lOut ? 1 : 0, rOut ? 1 : 0)
         // The two directions only lean from their centre lines on.
         now.push(at(surface, 0, 0, floor))
+        const foot = (o: number, yo: number) => {
+          const w = o + Math.sign(o) * PARAPET, down = this.wallTo(e, p.x - p.tz * w, p.z + p.tx * w, (y + yo) / this.lift)
+          now.push(at(surface, w, yo, floor), at(surface, w, down === null ? yo : down * this.lift - y - 0.3, floor), down === null ? 0 : 1)
+        }
+        foot(l, yl)
+        foot(r, yr)
       }
       if (last) {
         if (e.bridge) {
@@ -243,10 +256,15 @@ export class Structures {
         } else surface.quad(last[0]!, last[1]!, now[0]!, now[1]!)
         // Tunnels have no rails, the glow of the road walls marks their edges.
         if (e.bridge) {
-          solid.quad(last[2]!, last[3]!, now[2]!, now[3]!)
-          solid.quad(last[4]!, last[5]!, now[4]!, now[5]!)
-          // The side of the deck, but not where it goes on as another road
-          for (const [k, edge] of [[6, 10], [8, 11]] as const) if (last[edge] && now[edge]) solid.quad(last[k]!, last[k + 1]!, now[k]!, now[k + 1]!)
+          // Rails and the side of the deck, but not where it goes on as another road
+          for (const [rail, side, edge, inner, wall] of [[2, 6, 10, 0, 13], [4, 8, 11, 1, 16]] as const) {
+            if (!last[edge] || !now[edge]) continue
+            solid.quad(last[rail]!, last[rail + 1]!, now[rail]!, now[rail + 1]!)
+            if (last[wall + 2] && now[wall + 2]) {
+              surface.quad(last[inner]!, last[wall]!, now[inner]!, now[wall]!)
+              surface.quad(last[wall]!, last[wall + 1]!, now[wall]!, now[wall + 1]!)
+            } else solid.quad(last[side]!, last[side + 1]!, now[side]!, now[side + 1]!)
+          }
         }
       }
       last = now
@@ -289,14 +307,42 @@ export class Structures {
 
   /** Whether you can drive on from this spot onto another road. Same rules as the walls. */
   opensAt(e: Edge, x: number, z: number, y: number): boolean {
+    return this.roadsAt(e, x, z, y).length > 0
+  }
+
+  /** Width of a bridge where it has an edge of its own. At a fork the kerb is the one of the other road, and the deck must not cover that. */
+  private widest(e: Edge, side: number): number {
+    if (!e.bridge) return Infinity
+    let most = e.half + CAR_HALF
+    for (let s = 0; s <= e.len; s += 2) {
+      const p = this.g.pointAt(e, s), o = this.g.brink(e, s, side), out = side * (o + 0.5), x = p.x - p.tz * out, z = p.z + p.tx * out
+      if (o > most && !this.g.near(x, z, 15).some((v) => v !== e && this.g.project(v, x, z).d < v.half + CAR_HALF + 1.5)) most = o
+    }
+    return most
+  }
+
+  /** Height of the ground at the foot of a bridge, or null where it is too high for a wall or another road passes below. */
+  private wallTo(e: Edge, x: number, z: number, y: number): number | null {
+    const ground = this.g.terrain.at(x, z)
+    if (y - ground > LOW) return null
+    const below = this.g.near(x, z, 20).some((o) => {
+      if (o === e || o.tunnel) return false
+      const p = this.g.project(o, x, z)
+      return p.d < this.g.kerb(o, p, x, z) + 1 && y - this.g.heightOn(o, p.along, p.x, p.z) > 2.5
+    })
+    return below ? null : Math.min(ground, y)
+  }
+
+  /** The roads you can drive on to from this spot */
+  private roadsAt(e: Edge, x: number, z: number, y: number): Edge[] {
     const over = this.g.near(x, z, 15).filter((o) => {
       if (o === e) return false
       const p = this.g.project(o, x, z)
-      return !this.g.pastMouth(o, p, x, z) && p.d < this.g.kerb(o, p, x, z) - 0.2 && Math.abs(this.g.heightOn(o, p.along, p.x, p.z) - y) < 5
+      return !this.g.pastMouth(o, p, x, z) && p.d < this.g.kerb(o, p, x, z) - OPEN && Math.abs(this.g.heightOn(o, p.along, p.x, p.z) - y) < 5
     })
-    if (!over.length) return false
+    if (!over.length) return []
     const linked = new Set(this.g.reachable(e, x, z, REACH))
-    return over.some((o) => linked.has(o))
+    return over.filter((o) => linked.has(o))
   }
 
   /** Round pads fill the wedge where two pieces meet at an angle. */
@@ -305,7 +351,7 @@ export class Structures {
       // Where a normal street joins, the photo already shows the ground.
       if (this.g.byNode[n]!.some((id) => !this.g.edges[id]!.bridge && !this.g.edges[id]!.tunnel)) continue
       const s = n === e.a ? 0 : e.len
-      const r = Math.min(this.g.room(e, s, -1), this.g.room(e, s, 1)) + CAR_HALF
+      const r = Math.min(this.g.brink(e, s, -1), this.g.brink(e, s, 1))
       const x = this.g.nodeX[n]!, z = this.g.nodeZ[n]!, y = this.g.heightOn(e, s, x, z) * this.lift + 0.06
       const color = e.tunnel ? this.colors.at(e, s) : TUBE
       const centre = shape.point(x, y, z, color)

@@ -103,7 +103,7 @@ export class Graph {
   private readonly wide: number[] = []
   /** Heights at equal steps along each bridge */
   private readonly decks: Map<Edge, Float64Array> | null = null
-  /** Nodes at the end of a bridge or tunnel, or right in front of one */
+  /** Nodes at the end of a tunnel or a bridge that is not measured, or right in front of a tunnel */
   private readonly fixed: Uint8Array
   /** Results of `joint`, four per edge */
   private readonly joints: { half: number; over: number }[] = []
@@ -157,8 +157,8 @@ export class Graph {
       }
     }
     this.findMouths()
-    this.fixed = Uint8Array.from(this.byNode, (ids, n) => Number(this.mouths.has(n) || ids.some((id) => this.edges[id]!.bridge || this.edges[id]!.tunnel)))
     this.kerbs = kerbs ? new Kerbs(this.edges.map((e) => e.len), n, kerbs) : null
+    this.fixed = Uint8Array.from(this.byNode, (ids, n) => Number(this.mouths.has(n) || ids.some((id) => this.guessed(this.edges[id]!))))
     for (const e of this.edges) this.findTwins(e)
     // A long piece can miss a short one next to it, so pairs count from both sides.
     // On normal streets not when it is much longer, because most of it has no other half.
@@ -317,6 +317,11 @@ export class Graph {
     return !!this.mouths.get(n)?.some((m) => m.x === this.nodeX[n] && m.z === this.nodeZ[n])
   }
 
+  /** Tunnels, and bridges that are not in the survey, only have a width from their lanes. */
+  private guessed(e: Edge): boolean {
+    return e.tunnel || (e.bridge && !this.kerbs?.has(e.id))
+  }
+
   /** Drivable half width. The round kerbs at corners come on top, see `roadOutline`. */
   room(e: Edge, along: number, side: number): number {
     if (e.tunnel && e.len < SHORT && this.isMouth(e.a) && this.isMouth(e.b)) {
@@ -324,12 +329,12 @@ export class Graph {
       return this.width(e, 0, side) * (1 - t) + this.width(e, e.len, side) * t
     }
     const guess = () => this.width(e, along, side), real = this.kerbs?.beside(e.id, along / e.len, side, true) ?? null
-    if (real === null || e.bridge || e.tunnel) return guess()
+    if (real === null || this.guessed(e)) return guess()
     const k = this.trust(e, along)
     return k === 1 ? real : guess() * (1 - k) + real * k
   }
 
-  /** Bridges and tunnels keep their own widths, so streets go over to those in front of them. From 0 to 1, for the measured kerb. */
+  /** Tunnels and some bridges keep their own widths, so streets go over to those in front of them. From 0 to 1, for the measured kerb. */
   private trust(e: Edge, along: number): number {
     return Math.min(this.fixed[e.a] ? ease((along - 3) / KERB_TAPER) : 1, this.fixed[e.b] ? ease((e.len - along - 3) / KERB_TAPER) : 1)
   }
@@ -337,12 +342,12 @@ export class Graph {
   /** No spot of this road is further from its line than this. */
   widest(e: Edge): number {
     return this.wide[e.id] ||= Math.max(...[0, 0.5, 1].flatMap((t) => [this.width(e, e.len * t, -1), this.width(e, e.len * t, 1)]),
-      this.kerbs && !e.bridge && !e.tunnel ? this.kerbs.widest(e.id, e.a, e.b) : 0)
+      this.kerbs && !this.guessed(e) ? this.kerbs.widest(e.id, e.a, e.b) : 0)
   }
 
   /** Whether the kerbs here are measured, and not guessed from the lanes */
   measured(e: Edge, along: number): boolean {
-    return !e.bridge && !e.tunnel && this.trust(e, along) > 0.5 && !!this.kerbs?.beside(e.id, along / e.len, 1, true)
+    return !this.guessed(e) && this.trust(e, along) > 0.5 && !!this.kerbs?.beside(e.id, along / e.len, 1, true)
   }
 
   /** How far the middle of the car can get from the road line, on the way to one spot. `p` is that spot on the line. */
@@ -353,14 +358,18 @@ export class Graph {
   /** The same up to the kerb itself */
   kerb(e: Edge, p: Projected, x: number, z: number): number {
     const end = this.beyond(e, p, x, z, false)
-    if (end !== null) return end
-    const real = this.kerbs?.beside(e.id, p.along / e.len, p.side, false) ?? null, k = real === null || e.bridge || e.tunnel ? 0 : this.trust(e, p.along)
-    return k === 1 ? real! : (this.room(e, p.along, p.side) + CAR_HALF) * (1 - k) + (real ?? 0) * k
+    return end ?? this.brink(e, p.along, p.side)
+  }
+
+  /** From the line of the road to its edge, straight to the side */
+  brink(e: Edge, along: number, side: number): number {
+    const real = this.kerbs?.beside(e.id, along / e.len, side, false) ?? null, k = real === null || this.guessed(e) ? 0 : this.trust(e, along)
+    return k === 1 ? real! : (this.room(e, along, side) + CAR_HALF) * (1 - k) + (real ?? 0) * k
   }
 
   /** Past the end of a road only what was measured around the node counts. */
   private beyond(e: Edge, p: Projected, x: number, z: number, car: boolean): number | null {
-    if (!this.kerbs || e.bridge || e.tunnel || (p.along > 0.01 && p.along < e.len - 0.01)) return null
+    if (!this.kerbs || this.guessed(e) || (p.along > 0.01 && p.along < e.len - 0.01)) return null
     const n = p.along > 0.01 ? e.b : e.a
     return this.fixed[n] ? null : this.kerbs.around(n, x - p.x, z - p.z, car)
   }

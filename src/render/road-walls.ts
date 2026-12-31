@@ -21,6 +21,8 @@ export class RoadWalls {
       transparent: true,
       depthWrite: false,
       side: THREE.DoubleSide,
+      // The ground on screen is coarser than the line, and must not cut into it.
+      polygonOffset: true, polygonOffsetUnits: -3000,
       uniforms: { car: { value: new THREE.Vector3() } },
       vertexShader: `
         attribute float up;

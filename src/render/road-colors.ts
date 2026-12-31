@@ -1,6 +1,5 @@
 import type { Projection } from '../core/geo.ts'
 import type { Edge, Graph } from '../core/graph.ts'
-import { CAR_HALF } from '../core/outline.ts'
 import { tunnelOf } from '../core/portals.ts'
 import type { Rgb } from './structures.ts'
 
@@ -95,7 +94,7 @@ export class RoadColors {
       const e = g.edges[id]!
       if (!e.bridge) continue
       for (let d = 1; d < Math.min(e.len, ALONG_EDGE); d += 2) for (const side of [-1, 1]) for (const from of [0.4, 0.9]) {
-        const s = e.a === node ? d : e.len - d, p = g.pointAt(e, s), o = side * (g.room(e, s, side) + CAR_HALF - from)
+        const s = e.a === node ? d : e.len - d, p = g.pointAt(e, s), o = side * (g.brink(e, s, side) - from)
         spots.push([p.x - p.tz * o, p.z + p.tx * o])
       }
     }

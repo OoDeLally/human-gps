@@ -24,7 +24,13 @@ const CLIFF = 1
 const SIDE_SLOPE = 0.2
 /** The road into a tunnel is at least this far below a street that crosses it */
 const BELOW = 2
-
+/** Two levels of the survey that meet this closely are one surface, for example where a street goes onto a bridge */
+const SEAM = 0.3
+/** On the other side of such a line there has to be a road this close, and connected within so many metres */
+const GOES_ON = 9
+const LINKED = 40
+/** Share of a bridge that has to be in the survey */
+const MOSTLY = 0.8
 
 export interface Shape {
   /** A limit is a line where the open part of tram tracks ends. */
@@ -37,10 +43,12 @@ export interface Shape {
 }
 
 /** One height level of the city: where the surface is, and the line around it */
-class Ground {
+export class Ground {
   private readonly shapes: { rings: Float64Array[]; box: [number, number, number, number]; rows: Map<number, number[]>; open?: Shape['open'] }[] = []
   private readonly tiles = new Map<number, number[]>()
   private readonly walls = new Map<number, number[]>()
+  /** Lines where the surface goes on at another level */
+  private readonly seams = new Map<number, number[]>()
   private readonly key = (i: number, j: number) => (i + 5000) * 20000 + j + 5000
 
   constructor(shapes: Shape[]) {
@@ -67,6 +75,10 @@ class Ground {
         else this.tiles.set(this.key(i, j), [id])
       }
     }
+  }
+
+  /** Finds the kerbs. Needs the surfaces of the other levels. */
+  addWalls(shapes: Shape[], others: Ground[]): void {
     // Lines between two pieces of road are no kerbs. Only keep those with road on one side.
     // Barriers count anyway, they usually stand in the middle of one.
     for (const { kind, rings } of shapes) for (const r of rings) for (let i = 0; i + 3 < r.length; i += 2) {
@@ -79,9 +91,13 @@ class Ground {
         if ((kind === 'tram' || kind === 'limit') && !this.has(mx + nx, mz + nz) && !this.has(mx - nx, mz - nz)) continue
         if (kind !== 'barrier' && this.has(mx + nx, mz + nz) && this.has(mx - nx, mz - nz)) continue
         const wall = [ax + (bx - ax) * t0, az + (bz - az) * t0, ax + (bx - ax) * t1, az + (bz - az) * t1]
-        const c = this.key(Math.floor(mx / 8), Math.floor(mz / 8)), list = this.walls.get(c)
+        // Where another level starts just as this one ends, the road goes on. A road that passes below is on both sides.
+        const out = this.has(mx + nx, mz + nz) ? -SEAM / 0.12 : SEAM / 0.12
+        const seam = kind !== 'barrier' && kind !== 'limit' && others.some((o) => o.has(mx + nx * out, mz + nz * out) && !o.has(mx - nx * out, mz - nz * out))
+        const to = seam ? this.seams : this.walls
+        const c = this.key(Math.floor(mx / 8), Math.floor(mz / 8)), list = to.get(c)
         if (list) list.push(...wall)
-        else this.walls.set(c, wall)
+        else to.set(c, wall)
       }
     }
   }
@@ -103,11 +119,11 @@ class Ground {
   }
 
   /** Kerbs that can matter along a line of length FAR */
-  around(x: number, z: number, reach: number): number[] {
+  around(x: number, z: number, reach: number, seams = false): number[] {
     const out: number[] = []
     for (let i = Math.floor((x - reach) / 8) - 1; i <= Math.floor((x + reach) / 8) + 1; i++)
       for (let j = Math.floor((z - reach) / 8) - 1; j <= Math.floor((z + reach) / 8) + 1; j++) {
-        const list = this.walls.get(this.key(i, j))
+        const list = (seams ? this.seams : this.walls).get(this.key(i, j))
         if (list) for (const v of list) out.push(v)
       }
     return out
@@ -205,26 +221,52 @@ export function measureKerbs(g: Graph, shapes: Shape[]): Kerbs {
     else levels.set(s.level, [s])
   }
   // The ground first. Other levels only count where the ground has no road.
-  const grounds = [0, 1, -1, 2].flatMap((l) => (levels.has(l) ? [new Ground(levels.get(l)!)] : []))
+  const found = [0, 1, -1, 2].flatMap((l) => (levels.has(l) ? [{ level: l, shapes: levels.get(l)!, ground: new Ground(levels.get(l)!) }] : []))
+  for (const { shapes: own, ground } of found) ground.addWalls(own, found.map((f) => f.ground).filter((o) => o !== ground))
+  const grounds = found.map((f) => f.ground)
+  // A bridge is above whatever else is there.
+  const decks = [1, 2, 0, -1].flatMap((l) => found.filter((f) => f.level === l).map((f) => f.ground))
   const kerbs = new Kerbs(g.edges.map((e) => e.len), g.byNode.length)
   const put = (slot: number, kerb: number, car: number) => {
     kerbs.data[slot] = Math.round(Math.max(LEAST, kerb) * 10)
     kerbs.data[slot + 1] = Math.round(Math.max(LEAST - CAR_HALF, Math.min(car, kerb - CAR_HALF)) * 10)
   }
-  /** Kerb and room in one direction */
-  const measure = (x: number, z: number, nx: number, nz: number, ground: Ground, walls: number[]) => {
+  /** Whether the road goes on past a seam: a connected road lies on that level there. */
+  const goesOn = (roads: Edge[], from: Ground, to: Ground, x: number, z: number) => roads.some((o) => {
+    const p = g.project(o, x, z)
+    // The road can change its level just before or after. But looking down from a bridge, that would find what is below it.
+    return p.d < GOES_ON && (o.bridge && decks.indexOf(to) > decks.indexOf(from) ? [0] : [0, -GOES_ON, GOES_ON]).some((by) => { const q = g.pointAt(o, p.along + by); return groundAt(q.x, q.z, o.bridge) === to })
+  })
+  /** Kerb and room in one direction. `roads` are the ones connected to this spot. */
+  const measure = (x: number, z: number, nx: number, nz: number, ground: Ground, walls: number[], roads: Edge[]) => {
     let from = 0
     while (from <= BESIDE && !ground.has(x + nx * from, z + nz * from)) from += 0.25
     if (from > BESIDE) return null
-    const kerb = Math.min(FAR, from + look(walls, x + nx * from, z + nz * from, nx, nz))
+    let kerb = Math.min(FAR, from + look(walls, x + nx * from, z + nz * from, nx, nz)), at = ground
+    for (let i = 0; i < 6; i++) {
+      const seam = from + look(at.around(x, z, FAR, true), x + nx * from, z + nz * from, nx, nz)
+      // A barrier right at the seam is the edge of a bridge.
+      if (seam >= FAR || kerb < seam + 2 * SEAM) break
+      from = seam + SEAM
+      const px = x + nx * from, pz = z + nz * from, to = grounds.find((o) => o !== at && o.has(px, pz) && goesOn(roads, at, o, px, pz))
+      if (!to) { kerb = seam; break }
+      at = to
+      const more = at.around(x, z, FAR)
+      kerb = Math.min(FAR, from + look(more, px, pz, nx, nz))
+      // Edges of a road that passes below do not count up here.
+      walls = [...walls]
+      for (let k = 0; k < more.length; k += 4) if (!ground.has((more[k]! + more[k + 2]!) / 2, (more[k + 1]! + more[k + 3]!) / 2)) walls.push(more[k]!, more[k + 1]!, more[k + 2]!, more[k + 3]!)
+    }
     return { kerb, car: fits(walls, x, z, nx, nz, kerb) }
   }
+  /** Roads you can get to from here without a tunnel */
+  const linked = (e: Edge, x: number, z: number) => g.reachable(e, x, z, LINKED).filter((o) => !o.tunnel && g.project(o, x, z).d < FAR + GOES_ON)
   /** The level that has a road at a spot, or right beside it */
-  const groundAt = (x: number, z: number) => grounds.find((l) => l.has(x, z))
-    ?? grounds.find((l) => [0, 1, 2, 3, 4, 5, 6, 7].some((k) => l.has(x + Math.cos(k * 0.785) * BESIDE * 0.9, z + Math.sin(k * 0.785) * BESIDE * 0.9)))
+  const groundAt = (x: number, z: number, bridge: boolean) => (bridge ? decks : grounds).find((l) => l.has(x, z))
+    ?? (bridge ? decks : grounds).find((l) => [0, 1, 2, 3, 4, 5, 6, 7].some((k) => l.has(x + Math.cos(k * 0.785) * BESIDE * 0.9, z + Math.sin(k * 0.785) * BESIDE * 0.9)))
 
-  const otherRoad = (e: Edge, x: number, z: number) => g.near(x, z, 10).some((o) =>
-    o !== e && !o.tunnel && !o.bridge && !(o.name === e.name && (o.a === e.b || o.b === e.a || o.a === e.a || o.b === e.b) && Math.abs(direction(o) - direction(e)) < 0.2)
+  const otherRoad = (e: Edge, x: number, z: number, roads: Edge[]) => g.near(x, z, 10).some((o) =>
+    o !== e && !o.tunnel && (!o.bridge || roads.includes(o)) && !(o.name === e.name && (o.a === e.b || o.b === e.a || o.a === e.a || o.b === e.b) && Math.abs(direction(o) - direction(e)) < 0.2)
     && g.project(o, x, z).d < 8)
   const direction = (e: Edge) => { const p = g.pointAt(e, e.len / 2); return ((Math.atan2(p.tz, p.tx) % Math.PI) + Math.PI) % Math.PI }
 
@@ -233,13 +275,14 @@ export function measureKerbs(g: Graph, shapes: Shape[]): Kerbs {
   interface Side { e: Edge; k: number; own: Sample[]; open: boolean[]; most: number; straight: (number | undefined)[] }
   const sides = new Map<number, Side>()
   for (const e of g.edges) {
-    if (e.bridge || e.tunnel) continue
-    const n = kerbs.samples(e.id), found: Sample[][] = [[], []]
+    if (e.tunnel) continue
+    const n = kerbs.samples(e.id), found: Sample[][] = [[], []], links: Edge[][] = []
     for (let i = 0; i < n; i++) {
-      const p = g.pointAt(e, (e.len * i) / (n - 1)), ground = groundAt(p.x, p.z), walls = ground?.around(p.x, p.z, FAR)
+      const p = g.pointAt(e, (e.len * i) / (n - 1)), ground = groundAt(p.x, p.z, e.bridge), walls = ground?.around(p.x, p.z, FAR)
+      links.push(linked(e, p.x, p.z))
       for (const s of [0, 1]) {
         const k = s ? 1 : -1
-        found[s]!.push(ground ? measure(p.x, p.z, -p.tz * k, p.tx * k, ground, walls!) : null)
+        found[s]!.push(ground ? measure(p.x, p.z, -p.tz * k, p.tx * k, ground, walls!, links[i]!) : null)
       }
     }
     for (const s of [0, 1]) {
@@ -249,7 +292,7 @@ export function measureKerbs(g: Graph, shapes: Shape[]): Kerbs {
       const open = own.map((v, i) => {
         if (!v || v.kerb <= most) return false
         const p = g.pointAt(e, (e.len * i) / (n - 1)), d = Math.min(v.kerb, most + 3)
-        return !otherRoad(e, p.x - p.tz * k * d, p.z + p.tx * k * d)
+        return !otherRoad(e, p.x - p.tz * k * d, p.z + p.tx * k * d, links[i]!)
       })
       sides.set(e.id * 2 + s, { e, k, own, open, most, straight: own.map(() => undefined) })
     }
@@ -290,6 +333,18 @@ export function measureKerbs(g: Graph, shapes: Shape[]): Kerbs {
   }
   for (const [at, { e, k, own, open, most, straight }] of sides) {
     if (!own.some(Boolean)) continue
+    if (e.bridge) {
+      // All of a bridge or nothing, and only when the survey knows most of it.
+      if ([own, sides.get(at ^ 1)!.own].some((l) => l.filter(Boolean).length < l.length * MOSTLY)) continue
+      own.forEach((v, i) => {
+        const guess = g.room(e, (e.len * i) / (own.length - 1), k), slot = kerbs.slot(e.id, i, k)
+        // Both directions of a bridge meet in the middle.
+        if (!v || (e.twins.length && e.extra.side === k)) { put(slot, guess + CAR_HALF, guess); return }
+        const kerb = Math.min(open[i] ? most : v.kerb, straight[i] ?? Infinity)
+        put(slot, kerb, Math.min(v.car, kerb - CAR_HALF))
+      })
+      continue
+    }
     own.forEach((v, i) => {
       const slot = kerbs.slot(e.id, i, k)
       // Road on one side only: the line runs along the kerb.
@@ -299,18 +354,19 @@ export function measureKerbs(g: Graph, shapes: Shape[]): Kerbs {
     })
   }
   for (let node = 0; node < g.byNode.length; node++) {
-    if (g.byNode[node]!.every((id) => g.edges[id]!.bridge || g.edges[id]!.tunnel)) continue
-    const x = g.nodeX[node]!, z = g.nodeZ[node]!, ground = groundAt(x, z)
+    const own = g.byNode[node]!.map((id) => g.edges[id]!).filter((e) => !e.tunnel)
+    if (!own.length) continue
+    const x = g.nodeX[node]!, z = g.nodeZ[node]!, ground = groundAt(x, z, own.some((e) => e.bridge)), links = linked(own[0]!, x, z)
     if (!ground) continue
     const walls = ground.around(x, z, FAR)
-    const all = Array.from({ length: AROUND }, (_, i) => { const a = (i / AROUND) * 2 * Math.PI; return measure(x, z, Math.cos(a), Math.sin(a), ground, walls) })
+    const all = Array.from({ length: AROUND }, (_, i) => { const a = (i / AROUND) * 2 * Math.PI; return measure(x, z, Math.cos(a), Math.sin(a), ground, walls, links) })
     const closed = all.map(() => false)
     all.forEach((v, i) => {
       if (!v) return
       const wide = v.kerb
       // Driveways and car parks at a junction are no way on.
       const a = (i / AROUND) * 2 * Math.PI
-      const roads = v.kerb > OPEN ? g.near(x, z, FAR).filter((o) => !o.tunnel && !o.bridge) : []
+      const roads = v.kerb > OPEN ? g.near(x, z, FAR).filter((o) => !o.tunnel && (!o.bridge || links.includes(o))) : []
       while (v.kerb > OPEN && !roads.some((o) => g.project(o, x + Math.cos(a) * v.kerb, z + Math.sin(a) * v.kerb).d < OPEN)) v.kerb--
       closed[i] = v.kerb < wide
     })
@@ -347,8 +403,9 @@ export function stopAtCliffs(g: Graph, kerbs: Kerbs): number {
     }
   }
   for (let node = 0; node < g.byNode.length; node++) {
-    const e = g.byNode[node]!.map((id) => g.edges[id]!).find((o) => !o.bridge && !o.tunnel)
-    if (!e) continue
+    const all = g.byNode[node]!.map((id) => g.edges[id]!), e = all.find((o) => !o.tunnel)
+    // At the end of a bridge the ground always falls away.
+    if (!e || all.some((o) => o.bridge)) continue
     const x = g.nodeX[node]!, z = g.nodeZ[node]!, s = e.a === node ? 0 : e.len, y = g.heightOn(e, s, x, z)
     for (let i = 0; i < AROUND; i++) {
       const a = (i / AROUND) * 2 * Math.PI

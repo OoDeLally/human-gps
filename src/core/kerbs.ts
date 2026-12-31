@@ -30,6 +30,11 @@ export class Kerbs {
     this.data = data ?? new Uint8Array(size)
   }
 
+  /** Whether somebody measured this road at its start. Bridges are measured as a whole or not at all. */
+  has(edge: number): boolean {
+    return !!this.data[this.slot(edge, 0, 1)]
+  }
+
   samples(edge: number): number {
     return this.count[edge]!
   }

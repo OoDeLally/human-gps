@@ -1,5 +1,5 @@
 import type { Edge, Graph } from '../src/core/graph.ts'
-import type { Shape } from './measure-kerbs.ts'
+import { Ground, type Shape } from './measure-kerbs.ts'
 
 /**
  * The survey draws tram tracks as a surface of their own, next to the road.
@@ -17,6 +17,8 @@ const ACROSS = 14
 const NEAR = 14
 /** The mapped line of a track is this far off at most */
 const TRACK = 4
+/** Tracks end within this many metres along a street that crosses them */
+const WIDEST = 24
 const CELL = 16
 
 /** A piece of a mapped track. `only` when just trams and buses may use it. */
@@ -67,6 +69,13 @@ function rows(rings: Float64Array[]): Map<number, number[]> {
  * `rails` says for each street if it has the rails in its lanes.
  */
 export function openTracks(g: Graph, shapes: Shape[], rails: boolean[], tracks: Track[]): Shape[] {
+  const upper = shapes.filter((s) => s.level > 0), lower = shapes.filter((s) => s.level <= 0)
+  const [above, below] = [upper, lower].map((l) => new Ground(l.filter((s) => s.kind === 'road'))) as [Ground, Ground]
+  return [...openLevel(g, lower, rails, tracks, below, above), ...openLevel(g, upper, rails, tracks, above, null)]
+}
+
+/** The same for the ground, or for everything above it. `over` has the roads above, if there are any. */
+function openLevel(g: Graph, shapes: Shape[], rails: boolean[], tracks: Track[], own: Ground, over: Ground | null): Shape[] {
   const lines = new Lines<Track>()
   for (const t of tracks) {
     const n = Math.max(1, Math.ceil(Math.hypot(t.bx - t.ax, t.bz - t.az) / 8)), at = (k: number) => [t.ax + ((t.bx - t.ax) * k) / n, t.az + ((t.bz - t.az) * k) / n] as const
@@ -78,7 +87,11 @@ export function openTracks(g: Graph, shapes: Shape[], rails: boolean[], tracks: 
     return best
   }
   const along = (t: Track, tx: number, tz: number) => Math.abs((t.bx - t.ax) * tx + (t.bz - t.az) * tz) / (Math.hypot(t.bx - t.ax, t.bz - t.az) || 1) > ALONG
-  const street = (e: Edge) => !e.bridge && !e.tunnel
+  const street = (e: Edge) => {
+    if (!e.bridge) return !e.tunnel
+    const p = g.pointAt(e, e.len / 2)
+    return own.has(p.x, p.z) && !over?.has(p.x, p.z)
+  }
 
   // Where streets cross tracks
   const crossings = new Lines<{ ax: number; az: number; bx: number; bz: number; room: number }>()
@@ -89,9 +102,21 @@ export function openTracks(g: Graph, shapes: Shape[], rails: boolean[], tracks: 
     surfaces.set(j, list)
   }
   const onTracks = (x: number, z: number) => surfaces.get(Math.round(z))?.some(([a, b]) => x > a && x < b) ?? false
+  /** Whether the street is on a bridge here, although the map does not say so. Then there is no road beside the tracks, only above. */
+  const passesOver = (e: Edge, s: number): boolean => {
+    const p = g.pointAt(e, s)
+    if (!over?.has(p.x, p.z)) return false
+    return ![-1, 1].some((by) => {
+      for (let d = 1; d <= WIDEST; d++) {
+        const q = g.pointAt(e, s + d * by)
+        if (!onTracks(q.x, q.z)) return !over.has(q.x, q.z) && own.has(q.x + q.tx * by, q.z + q.tz * by)
+      }
+      return false
+    })
+  }
   for (const e of g.edges) if (street(e)) for (let s = 0; s <= e.len; s += 2) {
     const p = g.pointAt(e, s), t = track(p.x, p.z)
-    if (!onTracks(p.x, p.z)) continue
+    if (!onTracks(p.x, p.z) || passesOver(e, s)) continue
     if (t ? along(t, p.tx, p.tz) : onTracks(p.x + p.tx * ACROSS / 2, p.z + p.tz * ACROSS / 2) || onTracks(p.x - p.tx * ACROSS / 2, p.z - p.tz * ACROSS / 2)) continue
     crossings.add({ ax: p.x - p.tx * 3, az: p.z - p.tz * 3, bx: p.x + p.tx * 3, bz: p.z + p.tz * 3, room: Math.max(...e.sides) + TURN })
   }

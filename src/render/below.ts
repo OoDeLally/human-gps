@@ -1,6 +1,5 @@
 import * as THREE from 'three'
 import type { Edge, Graph } from '../core/graph.ts'
-import { CAR_HALF } from '../core/outline.ts'
 import { medianColor, type RoadColors } from './road-colors.ts'
 import { Shape, type Rgb } from './structures.ts'
 
@@ -47,7 +46,7 @@ export async function groundBelow(g: Graph, e: Edge, lift: number, colors: RoadC
   for (let i = 0; i <= n; i++) {
     const s = (i / n) * e.len, p = g.pointAt(e, s), top = g.heightOn(e, s, p.x, p.z), low = g.terrain.at(p.x, p.z)
     const at = (o: number, on = 0) => [p.x - p.tz * o + p.tx * on, p.z + p.tx * o + p.tz * on] as [number, number]
-    const reach = (side: number) => side * (g.room(e, s, side) + CAR_HALF + BESIDE), l = reach(-1), r = reach(1)
+    const reach = (side: number) => side * (g.brink(e, s, side) + BESIDE), l = reach(-1), r = reach(1)
     lows.push(low)
     rows.push(Array.from({ length: ACROSS + 1 }, (_, k) => {
       const o = l + ((r - l) * k) / ACROSS, [x, z] = at(o)
@@ -59,7 +58,7 @@ export async function groundBelow(g: Graph, e: Edge, lift: number, colors: RoadC
       if (top - low < LOW) return []
       for (let o = Math.abs(reach(side)) + 1; o < FARTHEST; o += 3) {
         const [x, z] = at(side * (o + 2))
-        if (g.near(x, z, 25).some((v) => { const q = g.project(v, x, z); return v.bridge && q.d < g.room(v, q.along, q.side) + CAR_HALF + BESIDE + 2 })) continue
+        if (g.near(x, z, 25).some((v) => { const q = g.project(v, x, z); return v.bridge && q.d < g.brink(v, q.along, q.side) + BESIDE + 2 })) continue
         for (let far = o; far < o + DROP_OVER; far += 4) if (Math.abs(g.terrain.at(...at(side * far)) - low) > DROP) return []
         // Further out it can be the river next to a bridge on land, but then the ground here is higher.
         const same = LOOK_AT.filter((far) => !far || Math.abs(g.terrain.at(...at(side * (o + far + 2))) - low) < AS_LOW)

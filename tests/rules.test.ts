@@ -338,6 +338,26 @@ describe('measured kerbs', () => {
     expect(g.kerb(e, g.project(e, 200, 2), 200, 2)).toBeGreaterThan(10)
   })
 
+  it('goes on where the survey changes to another level, but not to a road below', () => {
+    const up = (r: Shape): Shape => ({ ...r, level: 1 })
+    // The upper level starts at 50 m, along a slanted line. A road passes below it, and sticks out to the south.
+    const g = build([road(Float64Array.from([-10, -4, 45, -4, 55, 5, -10, 5, -10, -4])), up(road(Float64Array.from([45, -4, 110, -4, 110, 5, 55, 5, 45, -4]))), road(box(80, -30, 90, 30))])
+    const e = g.edges[0]!
+    for (const x of [30, 46, 50, 54, 70, 85]) {
+      expect(g.kerb(e, g.project(e, x, 2), x, 2), `south at ${x}`).toBeCloseTo(5, 0)
+      expect(g.kerb(e, g.project(e, x, -2), x, -2), `north at ${x}`).toBeCloseTo(4, 0)
+    }
+  })
+
+  it('measures bridges too', () => {
+    const bridge = { ...data, edges: [[0, 1, 0, 4, FLAG.bridge, 29, 50]] as PackedEdge[] }, plain = new Graph(bridge, flat)
+    const g = new Graph(bridge, flat, measureKerbs(plain, [{ ...road(box(-10, -3, 110, 7)), level: 1 }, road(box(-50, -40, 150, 40))]).data)
+    expect(g.brink(g.edges[0]!, 50, 1)).toBeCloseTo(7, 1)
+    expect(g.brink(g.edges[0]!, 50, -1)).toBeCloseTo(3, 1)
+    const unknown = new Graph(bridge, flat, measureKerbs(plain, []).data)
+    expect(unknown.room(unknown.edges[0]!, 50, 1)).toBeCloseTo(2.9)
+  })
+
   it('refuses kerbs of another road map', () => {
     expect(() => new Graph(data, flat, new Uint8Array(5))).toThrow(/npm run city/)
   })

@@ -150,3 +150,15 @@ it('draws no edge across the start of a bridge', () => {
     if (p.along > 2 && p.along < b.len - 2) expect(p.d).toBeGreaterThan(g.room(b, p.along, p.side) - 0.3)
   }
 })
+
+it('follows the kerbs on Wilsonova, over the tram tracks and onto the ramp', () => {
+  const e = g.near(164.5, -1953.4, 10).find((o) => o.name === 'Wilsonova' && g.project(o, 164.5, -1953.4).d < 2)!
+  const border = new Border(g)
+  border.update(e, 164.5, -1953.4)
+  const gap = (x: number, z: number) => Math.min(...border.lines.flatMap((l) => l.points.map(([a, , b]) => Math.hypot(a - x, b - z))))
+  // Corners of the surveyed kerb: the median, the outside of the ramp, and the inside of the ramp
+  for (const [x, z] of [[166.7, -1958.3], [169.2, -1942.5], [171.1, -1933.2], [172, -1928.8], [157.7, -1929], [160.1, -1919.2], [148.1, -1953], [144.2, -1955.3]] as const)
+    expect(gap(x, z), `${x}, ${z}`).toBeLessThan(1.3)
+  // The striped area between the street and the ramp is open.
+  for (const [x, z] of [[161, -1938], [157, -1940], [153, -1944]] as const) expect(gap(x, z), `${x}, ${z}`).toBeGreaterThan(2)
+})
