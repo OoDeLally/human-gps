@@ -15,7 +15,8 @@ import { FLAG, type CityData, type Footbridge, type PackedEdge, type Place, type
 import { beside, curveThrough, FOOT_HALF } from '../src/core/footbridges.ts'
 import { Graph, halfWidth } from '../src/core/graph.ts'
 import { measureKerbs, stopAtCliffs, type Shape } from './measure-kerbs.ts'
-import { districtOf, parseBarriers, parseSurfaces, surveyFiles, type Surface } from './survey.ts'
+import { districtOf, parseBarriers, parseSurfaces, parseTrams, surveyFiles, type Surface } from './survey.ts'
+import { openTracks, type Track } from './tram-tracks.ts'
 import { parkingOf, roadSides, type Parking } from './road-sides.ts'
 import { SPLIT, Terrain, type HeightMeta } from '../src/core/terrain.ts'
 import { cellsAround, sharpenMouths, tunnelMouths } from './tunnel-mouths.ts'
@@ -93,7 +94,7 @@ async function dem(ext: readonly number[], width: number, height: number): Promi
 const readTiff = async (b: Buffer) => (await fromArrayBuffer(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer)).getImage()
 const parse = (b: Buffer) => JSON.parse(b.toString()) as { osm3s: { timestamp_osm_base: string }; elements: OsmElement[] }
 
-const [roadsBuf, placesBuf, demBuf, pavementsBuf] = await Promise.all([
+const [roadsBuf, placesBuf, demBuf, pavementsBuf, tramsBuf] = await Promise.all([
   cached('roads.json', () => overpass(
     `way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street)(_link)?$"](${wide.join(',')});out body;>;out skel qt;`,
   )),
@@ -117,6 +118,7 @@ const [roadsBuf, placesBuf, demBuf, pavementsBuf] = await Promise.all([
   cached('pavements.json', () => overpass(
     `(way["footway"~"^(sidewalk|crossing)$"](${wide.join(',')});node["barrier"="kerb"](${wide.join(',')}););out tags geom qt;`,
   )),
+  cached('trams.json', () => overpass(`way["railway"="tram"](${bbox});out geom;`)),
 ])
 
 // ---------- terrain ----------
@@ -153,18 +155,23 @@ const pos = new Map<number, [number, number]>()
 for (const e of roads.elements) if (e.type === 'node') pos.set(e.id, proj.fromLonLat(e.lon!, e.lat!))
 
 const ALLOWED = new Set(['yes', 'destination', 'permissive', 'designated'])
+const forCars = (t: Record<string, string>) => {
+  const access = t.motorcar ?? t.motor_vehicle ?? t.vehicle ?? t.access
+  return access === undefined || ALLOWED.has(access)
+}
+/** The rails of a tram lie in the lanes of this street. */
+const hasRails = (t: Record<string, string>) => t.railway === 'tram' || Object.entries(t).some(([k, v]) => k.startsWith('embedded_rails') && /tram|yes/.test(v))
 const CLASS: Record<string, RoadClass> = { motorway: 0, trunk: 0, primary: 1, secondary: 2, tertiary: 3 }
 const ways = roads.elements.filter((e) => {
   if (e.type !== 'way') return false
   const t = e.tags!
-  const access = t.motorcar ?? t.motor_vehicle ?? t.vehicle ?? t.access
-  return access === undefined || ALLOWED.has(access)
+  return forCars(t)
 })
 
 const uses = new Map<number, number>()
 for (const w of ways) w.nodes!.forEach((n, i, all) => uses.set(n, (uses.get(n) ?? 0) + (i === 0 || i === all.length - 1 ? 2 : 1)))
 
-interface RawEdge { a: number; b: number; inner: number[]; name: string | null; cls: RoadClass; flags: number; half: number; kmh: number; parking: Parking }
+interface RawEdge { a: number; b: number; inner: number[]; name: string | null; cls: RoadClass; flags: number; half: number; kmh: number; parking: Parking; rails: boolean }
 // Limits missing on one piece of a street are taken from the rest of that street.
 const DEFAULT_KMH = 50
 const signed = (t: Record<string, string>) => {
@@ -202,7 +209,7 @@ for (const w of ways) {
   let from = 0
   for (let i = 1; i < nodes.length; i++) {
     if (uses.get(nodes[i]!)! < 2) continue
-    rawEdges.push({ a: nodes[from]!, b: nodes[i]!, inner: nodes.slice(from + 1, i), name: t.name?.replace(/\u00a0/g, ' ') ?? null, cls, flags, half, kmh, parking })
+    rawEdges.push({ a: nodes[from]!, b: nodes[i]!, inner: nodes.slice(from + 1, i), name: t.name?.replace(/\u00a0/g, ' ') ?? null, cls, flags, half, kmh, parking, rails: hasRails(t) })
     from = i
   }
 }
@@ -285,6 +292,7 @@ if (city.survey) {
   const json = async <T>(file: string, load: () => Promise<T>) => JSON.parse((await cached(file, async () => Buffer.from(JSON.stringify(await load())))).toString()) as T
   const left = [
     ...(await json('survey.json', () => surveyFiles(region, 'OPL'))).map((url) => ({ url, file: 'survey', parse: parseSurfaces })),
+    ...(await json('survey.json', () => surveyFiles(region, 'OPL'))).map((url) => ({ url, file: 'trams', parse: parseTrams })),
     ...(await json('barriers.json', () => surveyFiles(region, 'KR'))).map((url) => ({ url, file: 'barriers', parse: parseBarriers })),
   ]
   await Promise.all([0, 1, 2].map(async () => {
@@ -299,7 +307,12 @@ if (city.survey) {
     }
   }))
 }
-const kerbLines = measureKerbs(new Graph({ names, nodes, nodeHeights: noHeights, edges, sides }, coarse), shapes)
+const tracks: Track[] = (parse(tramsBuf).elements as (OsmElement & { geometry?: { lat: number; lon: number }[] })[]).flatMap((w) => {
+  const t = w.tags!, only = t.highway === 'busway' || (!!t.highway && !forCars(t)), line = w.geometry!.map((p) => proj.fromLonLat(p.lon, p.lat))
+  return line.slice(1).map(([bx, bz], i) => ({ ax: line[i]![0], az: line[i]![1], bx, bz, only }))
+})
+const plain = new Graph({ names, nodes, nodeHeights: noHeights, edges, sides }, coarse)
+const kerbLines = measureKerbs(plain, openTracks(plain, shapes, kept.map((e) => e.rails), tracks))
 
 // ---------- tunnel mouths ----------
 // The grid smears the wall above a tunnel over the road in front of it, so the

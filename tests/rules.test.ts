@@ -21,6 +21,7 @@ import { isWater } from '../src/render/below.ts'
 import { medianColor, RoadColors } from '../src/render/road-colors.ts'
 import type { Rgb } from '../src/render/structures.ts'
 import { sharpenMouths, tunnelMouths } from '../scripts/tunnel-mouths.ts'
+import { openTracks } from '../scripts/tram-tracks.ts'
 
 // A 200 m square. Bottom, right and top are two-way, the left side is one-way north.
 //   3 --- 2
@@ -776,4 +777,26 @@ it('closes the mouth of a side road straight from corner to corner', () => {
   const square = [4, 4, ...Array<number>(20).fill(16), 4, 4]
   expect(across(square, square.map((k) => k === 16), square.map((_, i) => i * 2)).some((v) => v !== undefined)).toBe(false)
   expect(across(kerbs, kerbs.map(() => false), at).some((v) => v !== undefined)).toBe(false)
+})
+
+it('opens tram tracks to cars only with rails in the lanes, and at crossings', () => {
+  // Two one-way halves 12 m apart with tracks between them, and a street across at 100 m
+  const flat = new Terrain({ x0: -5000, z0: -5000, dx: 5000, dz: 5000, w: 3, h: 3 }, new Int16Array(9))
+  const data = { names: ['Main', 'Side'], nodes: [0, 0, 2000, 0, 2000, 120, 0, 120, 1000, -400, 1000, 500], nodeHeights: [0, 0, 0, 0, 0, 0],
+    edges: [[0, 1, 0, 4, FLAG.oneway, 29, 50], [2, 3, 0, 4, FLAG.oneway, 29, 50], [4, 5, 1, 4, 0, 29, 50]] as PackedEdge[] }
+  const box = (x0: number, z0: number, x1: number, z1: number) => Float64Array.from([x0, z0, x1, z0, x1, z1, x0, z1, x0, z0])
+  const plain = new Graph(data, flat)
+  const room = (rails: boolean, only: boolean, mapped = true) => {
+    const shapes: Shape[] = [box(-10, -4, 210, 3), box(-10, 9, 210, 16), box(95, -50, 105, -4), box(95, 16, 105, 60)].map((r) => ({ kind: 'road', level: 0, rings: [r] }))
+    shapes.push({ kind: 'tram', level: 0, rings: [box(-10, 3, 210, 9)] })
+    const tracks = mapped ? [{ ax: -10, az: 6, bx: 210, bz: 6, only }] : []
+    const kerbs = measureKerbs(plain, openTracks(plain, shapes, [rails, rails, false], tracks))
+    return [50, 100].map((x) => kerbs.beside(0, x / 200, 1, false)!)
+  }
+  // Its own tracks: closed along the street, open where the other one crosses
+  for (const [beside, crossing] of [room(false, false), room(false, false, false), room(true, true)]) {
+    expect(beside).toBeCloseTo(3, 0)
+    expect(crossing).toBeGreaterThan(10)
+  }
+  expect(room(true, false)[0]).toBeGreaterThan(10)
 })

@@ -18,6 +18,8 @@ export const KINDS = {
   ppkpol: 'road',
   doopol: 'island',
 } as const
+/** Tram tracks */
+const TRAMS = { trapol: 'tram' } as const
 /** Lines that no car gets through. The survey draws one road surface across all of them. */
 const BARRIERS = [
   /** Crash barrier */
@@ -29,7 +31,7 @@ const BARRIERS = [
   /** Noise barrier */
   'proste',
 ]
-export type Kind = (typeof KINDS)[keyof typeof KINDS] | 'barrier'
+export type Kind = (typeof KINDS)[keyof typeof KINDS] | 'barrier' | 'tram'
 
 export interface Surface {
   kind: Kind
@@ -84,9 +86,11 @@ function points(list: string, size: number): number[] {
   return out
 }
 
-export function parseSurfaces(zip: Buffer): Surface[] {
+export const parseTrams = (zip: Buffer) => parseSurfaces(zip, TRAMS)
+
+export function parseSurfaces(zip: Buffer, kinds: Record<string, Kind> = KINDS): Surface[] {
   const xml = unzip(zip), out: Surface[] = []
-  for (const [prefix, kind] of Object.entries(KINDS)) for (const { text, level } of objects(xml, prefix)) {
+  for (const [prefix, kind] of Object.entries(kinds)) for (const { text, level } of objects(xml, prefix)) {
     const flat = /<cmn:Plocha2D>([\s\S]*?)<\/cmn:Plocha2D>/.exec(text)?.[1]
     if (flat) out.push({ kind, level, rings: [...flat.matchAll(/<gml:posList>([^<]+)</g)].map((m) => points(m[1]!, 2)) })
   }

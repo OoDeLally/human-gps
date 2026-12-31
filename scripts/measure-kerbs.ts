@@ -27,22 +27,25 @@ const BELOW = 2
 
 
 export interface Shape {
-  kind: Kind
+  /** A limit is a line where the open part of tram tracks ends. */
+  kind: Kind | 'limit'
   level: number
   /** x,z pairs, outline first, then holes. Just one line for a barrier. */
   rings: Float64Array[]
+  /** Which part of tram tracks is open to cars */
+  open?: (x: number, z: number) => boolean
 }
 
 /** One height level of the city: where the surface is, and the line around it */
 class Ground {
-  private readonly shapes: { rings: Float64Array[]; box: [number, number, number, number]; rows: Map<number, number[]> }[] = []
+  private readonly shapes: { rings: Float64Array[]; box: [number, number, number, number]; rows: Map<number, number[]>; open?: Shape['open'] }[] = []
   private readonly tiles = new Map<number, number[]>()
   private readonly walls = new Map<number, number[]>()
   private readonly key = (i: number, j: number) => (i + 5000) * 20000 + j + 5000
 
   constructor(shapes: Shape[]) {
-    for (const { kind, rings } of shapes) {
-      if (kind === 'barrier') continue
+    for (const { kind, rings, open } of shapes) {
+      if (kind === 'barrier' || kind === 'limit') continue
       let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity
       const rows = new Map<number, number[]>(), outer = rings[0]!
       for (let i = 0; i < outer.length; i += 2) {
@@ -57,7 +60,7 @@ class Ground {
           else rows.set(k, [r[i]!, a, r[i + 2]!, b])
         }
       }
-      const id = this.shapes.push({ rings, box: [x0, z0, x1, z1], rows }) - 1
+      const id = this.shapes.push({ rings, box: [x0, z0, x1, z1], rows, open }) - 1
       for (let i = Math.floor(x0 / CELL); i <= Math.floor(x1 / CELL); i++) for (let j = Math.floor(z0 / CELL); j <= Math.floor(z1 / CELL); j++) {
         const list = this.tiles.get(this.key(i, j))
         if (list) list.push(id)
@@ -72,6 +75,8 @@ class Ground {
       const n = Math.max(1, Math.ceil(l / 4)), nx = (-(bz - az) / l) * 0.12, nz = ((bx - ax) / l) * 0.12
       for (let k = 0; k < n; k++) {
         const t0 = k / n, t1 = (k + 1) / n, mx = ax + ((bx - ax) * (t0 + t1)) / 2, mz = az + ((bz - az) * (t0 + t1)) / 2
+        // Tracks that are closed to cars have no edge of their own.
+        if ((kind === 'tram' || kind === 'limit') && !this.has(mx + nx, mz + nz) && !this.has(mx - nx, mz - nz)) continue
         if (kind !== 'barrier' && this.has(mx + nx, mz + nz) && this.has(mx - nx, mz - nz)) continue
         const wall = [ax + (bx - ax) * t0, az + (bz - az) * t0, ax + (bx - ax) * t1, az + (bz - az) * t1]
         const c = this.key(Math.floor(mx / 8), Math.floor(mz / 8)), list = this.walls.get(c)
@@ -83,7 +88,7 @@ class Ground {
 
   has(x: number, z: number): boolean {
     for (const id of this.tiles.get(this.key(Math.floor(x / CELL), Math.floor(z / CELL))) ?? []) {
-      const { box, rows } = this.shapes[id]!
+      const { box, rows, open } = this.shapes[id]!
       if (x < box[0] || z < box[1] || x > box[2] || z > box[3]) continue
       const e = rows.get(Math.floor(z / 4))
       if (!e) continue
@@ -92,7 +97,7 @@ class Ground {
         const az = e[i + 1]!, bz = e[i + 3]!
         if (az > z !== bz > z && x < e[i]! + ((z - az) / (bz - az)) * (e[i + 2]! - e[i]!)) odd = !odd
       }
-      if (odd) return true
+      if (odd && (!open || open(x, z))) return true
     }
     return false
   }
