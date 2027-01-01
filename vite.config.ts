@@ -39,4 +39,32 @@ function debugLocations(): Plugin {
   }
 }
 
-export default defineConfig({ plugins: [debugLocations()] })
+/** The raw downloads around a spot, for the debug menu. Only exists in the dev server. */
+function debugSources(): Plugin {
+  return {
+    name: 'debug-sources',
+    apply: 'serve',
+    configureServer(server) {
+      server.middlewares.use('/__debug/sources', async (req, res) => {
+        const reply = (status: number, body: unknown) => {
+          res.statusCode = status
+          res.setHeader('Content-Type', 'application/json')
+          res.end(JSON.stringify(body))
+        }
+        try {
+          const q = new URL(req.url ?? '', 'http://localhost').searchParams
+          const [x, z, r] = ['x', 'z', 'r'].map((k) => Number(q.get(k) ?? NaN)) as [number, number, number]
+          if (![x, z, r].every(Number.isFinite) || r <= 0 || r > 500) return reply(400, { error: 'x, z and r have to be numbers, r up to 500' })
+          // Only loaded when somebody looks at the sources.
+          const { sourcesAround } = await import('./scripts/debug-sources.ts')
+          const found = await sourcesAround(q.get('city') ?? '', x, z, r)
+          reply(found ? 200 : 404, found ?? { error: 'No raw data here. Run "npm run city -- <id>" first.' })
+        } catch (err) {
+          reply(500, { error: String(err) })
+        }
+      })
+    },
+  }
+}
+
+export default defineConfig({ plugins: [debugLocations(), debugSources()] })

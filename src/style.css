@@ -11,7 +11,8 @@
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; overflow: hidden; background: #b9c4c9; }
-#view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+#view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+#view.held { cursor: grabbing; }
 #ui { position: fixed; inset: 0; pointer-events: none; }
 #ui > * { pointer-events: auto; }
 [hidden] { display: none !important; }

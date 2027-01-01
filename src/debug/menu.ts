@@ -1,13 +1,15 @@
 import { el } from '../ui/dom.ts'
 import './menu.css'
+import { installSources, type SourcesHost } from './sources.ts'
 import { teleportSection, type TeleportHost } from './teleport.ts'
 
 const KEY = 'debug-options'
 
 /** Every switch in the menu. Add a line here to get a new one. */
 const OPTIONS = {
-  noPolice: { label: 'No police', help: 'Drive the wrong way without being stopped' },
+  noPolice: { label: 'No police', help: 'Drive the wrong way without being stopped, and reverse at full speed' },
   info: { label: 'Show position', help: 'Keeps the exact spot and view on screen, for screenshots' },
+  sources: { label: 'Show data sources', help: 'Draws the raw data of every source in its own colour, before our build changes it' },
   resume: { label: 'Resume after reload', help: 'Reloading the page continues the same trip where the car was' },
 }
 export type DebugOptions = Record<keyof typeof OPTIONS, boolean>
@@ -19,7 +21,7 @@ function load(): DebugOptions {
 }
 
 /** Debug menu on ~. Only loaded by the dev server, see main.ts. Returns the live options. */
-export function installDebugMenu(host: TeleportHost & { pause(on: boolean): void; info(): string }): DebugOptions {
+export function installDebugMenu(host: TeleportHost & { pause(on: boolean): void; info(): string; sources: SourcesHost }): DebugOptions {
   const options = load()
   const badge = el('div', { className: 'debug-badge' })
   const info = el('div', { className: 'debug-info', hidden: true })
@@ -30,6 +32,7 @@ export function installDebugMenu(host: TeleportHost & { pause(on: boolean): void
     info.textContent = host.info()
     requestAnimationFrame(follow)
   }
+  const showSources = installSources(host.sources)
   const mark = () => {
     const on = Object.entries(OPTIONS).filter(([k]) => options[k as keyof DebugOptions]).map(([, o]) => o.label)
     badge.textContent = on.length ? `Debug: ${on.join(', ')}` : ''
@@ -39,6 +42,7 @@ export function installDebugMenu(host: TeleportHost & { pause(on: boolean): void
     const box = el('input', { type: 'checkbox', checked: options[id], onchange: () => {
       options[id] = box.checked
       if (id === 'info' && box.checked) follow()
+      if (id === 'sources') showSources(box.checked)
       localStorage.setItem(KEY, JSON.stringify(options))
       mark()
     } })
@@ -50,6 +54,7 @@ export function installDebugMenu(host: TeleportHost & { pause(on: boolean): void
   document.body.append(badge, info, panel)
   mark()
   follow()
+  showSources(options.sources)
 
   function open(on: boolean): void {
     panel.hidden = !on

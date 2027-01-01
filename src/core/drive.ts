@@ -31,6 +31,8 @@ const GRAVITY = 9.81
 const WHEELBASE = 3.55
 /** Front wheels at full lock, in radians. Gives a turning circle of about 11 m. */
 const FULL_LOCK = 0.6
+/** Top speed backwards, in m/s */
+const REVERSE = 7
 const REACH = 55
 const WRONG_WAY_LIMIT = 14
 /** After a police stop you go back at least this far before the bad turn. */
@@ -57,7 +59,7 @@ export class Drive {
   grade = 0
   driven = 0
   busts = 0
-  /** Switched off by the debug menu to allow driving the wrong way */
+  /** Switched off by the debug menu to allow driving the wrong way, and reversing as fast as driving forward */
   policed = true
   /** Where the front wheels point relative to the car, in radians. Positive is right. */
   wheelAngle = 0
@@ -190,7 +192,8 @@ export class Drive {
     if (c.handbrake) slowTo(0, 13)
     else if (c.brake) {
       if (this.speed > 0) slowTo(0, 30 - pull)
-      else slowTo(-7, 9)
+      else if (this.policed) slowTo(-REVERSE, 9)
+      else slowTo(-top, 15)
     } else if (c.gas) {
       if (this.speed < 0) slowTo(0, 30)
       else if (this.speed > top) slowTo(top, 14)

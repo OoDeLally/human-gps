@@ -11,6 +11,7 @@ import { Drive, type Controls } from './core/drive.ts'
 import type { CityData } from './core/format.ts'
 import { cityProjection } from './core/geo.ts'
 import { Graph } from './core/graph.ts'
+import { unpackHeights } from './core/packed-heights.ts'
 import { Terrain } from './core/terrain.ts'
 import { arrived, BUST_COST, HINT_COST, nearestTarget, randomTrip, score, type Level, type Trip } from './core/trips.ts'
 import { World } from './render/world.ts'
@@ -40,6 +41,36 @@ addEventListener('keydown', (e) => {
 addEventListener('keyup', (e) => held.delete(e.code))
 addEventListener('blur', () => held.clear())
 const on = (...codes: string[]) => codes.some((c) => held.has(c))
+/** Some browsers count scrolling in lines. Pixels per line. */
+const LINE = 33
+// The wheel zooms. Dragging turns the view around the car. The pointer stays captured, so letting go outside of the window counts too.
+function dragView(look: World['look']): void {
+  let at: { id: number; x: number; y: number } | null = null
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || at) return
+    at = { id: e.pointerId, x: e.clientX, y: e.clientY }
+    canvas.setPointerCapture(e.pointerId)
+    canvas.classList.add('held')
+    look.grab()
+  })
+  canvas.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== at?.id) return
+    look.drag(e.clientX - at.x, e.clientY - at.y)
+    at = { id: at.id, x: e.clientX, y: e.clientY }
+  })
+  // Comes after a normal release as well as when the browser takes the pointer away.
+  canvas.addEventListener('lostpointercapture', (e) => {
+    if (e.pointerId !== at?.id) return
+    at = null
+    canvas.classList.remove('held')
+    look.release()
+  })
+  // Not passive, because pinching on a touchpad would zoom the whole page.
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault()
+    look.scroll(e.deltaY * (e.deltaMode === WheelEvent.DOM_DELTA_LINE ? LINE : 1))
+  }, { passive: false })
+}
 let steer = 0
 const sound = new Sound()
 
@@ -69,7 +100,7 @@ async function load() {
     get('kerbs.bin').then((r) => r.arrayBuffer()),
     document.fonts.load('600 66px "Barlow Semi Condensed"', 'Aěšč'),
   ])
-  const graph = new Graph(data, new Terrain(data.heights, new Int16Array(bin)), new Uint8Array(kerbs))
+  const graph = new Graph(data, new Terrain(data.heights, await unpackHeights(new Uint8Array(bin), data.heights)), new Uint8Array(kerbs))
   const proj = cityProjection(city.bbox)
   return { data, graph, proj, world: new World(canvas, city, graph, proj, data.footbridges) }
 }
@@ -80,6 +111,7 @@ load().then(run, (err: unknown) => {
 })
 
 function run({ data, graph, proj, world }: Awaited<ReturnType<typeof load>>) {
+  dragView(world.look)
   let trip: Trip = randomTrip(graph, data.places, 'easy')
   let drive = new Drive(graph, trip.start)
   let seconds = 0, hints = 0, still = 0, hintLeft = 0, policeLeft = 0
@@ -112,7 +144,7 @@ function run({ data, graph, proj, world }: Awaited<ReturnType<typeof load>>) {
       levelButton('easy', 'Easy', 'Stations and famous places'),
       levelButton('medium', 'Medium', 'Squares, theatres, museums and parks'),
       levelButton('hard', 'Hard', 'Any street in the city')),
-    el('p', { className: 'keys' }, el('kbd', { textContent: 'Arrows' }), ' or ', el('kbd', { textContent: 'WASD' }), ' to drive, ', el('kbd', { textContent: 'Space' }), ' for the hand brake, ', el('kbd', { textContent: 'M' }), ` to mute. Stop for ${HINT_AFTER} seconds to get a hint (${HINT_COST} points).`),
+    el('p', { className: 'keys' }, el('kbd', { textContent: 'Arrows' }), ' or ', el('kbd', { textContent: 'WASD' }), ' to drive, ', el('kbd', { textContent: 'Space' }), ' for the hand brake, ', el('kbd', { textContent: 'M' }), ` to mute. Drag with the mouse to look around, scroll to zoom. Stop for ${HINT_AFTER} seconds to get a hint (${HINT_COST} points).`),
   )
   const credit = el('div', { className: 'credit' },
     'Photo and terrain ', el('a', { href: city.imagery.creditUrl, target: '_blank', rel: 'noopener', textContent: city.imagery.credit }),
@@ -280,6 +312,7 @@ function run({ data, graph, proj, world }: Awaited<ReturnType<typeof load>>) {
       debug = installDebugMenu({
         pause,
         here,
+        sources: { city: city.id, graph, lift: world.lift, scene: world.extra, car: () => drive },
         info: () => debugInfo(here(), drive, world.view, steer, `${innerWidth}x${innerHeight} @${devicePixelRatio}`, `${data.builtFrom} ${data.edges.length}`),
         go: (l) => {
           const [x, z] = proj.fromLonLat(l.lon, l.lat)

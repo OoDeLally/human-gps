@@ -1,3 +1,4 @@
+import type { PortalEdges } from './portal-edges.ts'
 import { smoothCurve } from './smooth.ts'
 import type { Terrain } from './terrain.ts'
 
@@ -49,6 +50,14 @@ const DENT_UP = 0.4
 const SPECK = 60
 /** The surface takes over the height of the edge within this distance */
 const BAND = 6
+/** An edge this close to the true edge of an underpass is moved there */
+const SNAP = 5
+/** A mouth has a wall on a side if the ground there is at least this share of the beam's height above the road */
+const WALL = 0.5
+/** Without a wall the beam ends right at its corner. This many points past it are held on the ground. */
+const FOOT = 8
+/** Past the end of a wall its height goes over to the plain one within this many metres */
+const EASE = 6
 
 /** A point of the smoothed surface */
 export interface Surface {
@@ -72,11 +81,13 @@ interface Field {
 /** The banks with a smooth edge. Each one is worked out as a whole, the first time it is needed. */
 export class Banks {
   private readonly t: Terrain
+  private readonly portals: PortalEdges | null
   /** Terrain cell to its bank */
   private readonly fields = new Map<number, Field>()
 
-  constructor(t: Terrain) {
+  constructor(t: Terrain, portals: PortalEdges | null = null) {
     this.t = t
+    this.portals = portals
   }
 
   at(x: number, z: number): Surface | null {
@@ -171,20 +182,23 @@ export class Banks {
       return p < 0 || q < 0 || p >= w || q >= f.h || Number.isNaN(f.rise[k]!) ? null : a[k]!
     }
     for (const { line, closed } of edges(f, sx, sz)) {
-      const curve = smoothCurve(line, WAVE, DENT, closed), n = curve.length
-      if (n < 3) continue
-      const next = (i: number, by: number) => curve[closed ? (i + by + n) % n : Math.min(n - 1, Math.max(0, i + by))]!
-      const normals = curve.map((_, i) => {
-        const a = next(i, -1), b = next(i, 1), d = Math.hypot(b[0]! - a[0]!, b[1]! - a[1]!) || 1
+      const smooth = smoothCurve(line, WAVE, DENT, closed)
+      if (smooth.length < 3) continue
+      const across = (c: number[][]) => c.map((_, i) => {
+        const at = (by: number) => c[closed ? (i + by + c.length) % c.length : Math.min(c.length - 1, Math.max(0, i + by))]!
+        const a = at(-1), b = at(1), d = Math.hypot(b[0]! - a[0]!, b[1]! - a[1]!) || 1
         return [-(b[1]! - a[1]!) / d, (b[0]! - a[0]!) / d] as const
       })
       // Which side the bank is on
       let vote = 0
-      curve.forEach(([x, z], i) => {
-        const [a, b] = normals[i]!
+      const before = across(smooth)
+      smooth.forEach(([x, z], i) => {
+        const [a, b] = before[i]!
         vote += (read(f.rise, x! + a * 3, z! + b * 3) ?? HANGS_AT) - (read(f.rise, x! - a * 3, z! - b * 3) ?? HANGS_AT)
       })
       const s = vote < 0 ? -1 : 1
+      const { curve, parts } = this.portals ? snapped(this.portals, smooth, before.map(([a, b]) => [a * s, b * s]), f, closed, (x, z) => this.t.bank(x, z) !== null) : { curve: smooth, parts: [] }
+      const n = curve.length, normals = across(curve)
       // The height just behind the edge, because the scan already slopes down at the edge itself
       let known = NaN
       const tops = curve.map(([x, z], i) => [read(f.top, x! + normals[i]![0] * s * 2.5, z! + normals[i]![1] * s * 2.5) ?? read(f.top, x!, z!) ?? NaN])
@@ -197,6 +211,12 @@ export class Banks {
         for (let d = -4; d <= 4; d++) sum += Math.min(1, free[closed ? (i + d + n * 4) % n : Math.min(n - 1, Math.max(0, i + d))]! / 2)
         return sum / 9
       })
+      if (this.portals) {
+        const ground = curve.map(([x, z]) => this.t.at(x! + f.x0, z! + f.z0))
+        // Between the corner and the next point of the wall the corner is often closer, but that is not the portal any more.
+        const past = curve.map(([x, z], i) => !!parts[i]?.portal && !this.portals!.onPortal(parts[i]!.mouth, x! + f.x0, z! + f.z0))
+        straightTops(this.portals, level, tops, ground, parts, past, free, hold, closed)
+      }
       for (let i = 0; i < (closed ? n : n - 1); i++) {
         const j = (i + 1) % n, [ax, az] = curve[i]!, [bx, bz] = curve[j]!
         const ex = bx! - ax!, ez = bz! - az!, len = ex * ex + ez * ez || 1e-9
@@ -208,8 +228,9 @@ export class Banks {
           const ox = x - ex * u, oz = z - ez * u, d = Math.hypot(ox, oz), k = q * w + p
           if (d >= best[k]!) continue
           best[k] = d
-          const a = normals[i]!, b = normals[j]!
-          side[k] = (ox * (a[0] + (b[0] - a[0]) * u) + oz * (a[1] + (b[1] - a[1]) * u)) * s < 0 ? -1 : 1
+          // At a sharp corner only the direction in the middle tells the two sides apart.
+          const [a, b] = u === 0 ? normals[i]! : u === 1 ? normals[j]! : [-ez, ex]
+          side[k] = (ox * a + oz * b) * s < 0 ? -1 : 1
           height[k] = level[i]![0]! + (level[j]![0]! - level[i]![0]!) * u
           held[k] = hold[i]! + (hold[j]! - hold[i]!) * u
         }
@@ -224,6 +245,155 @@ export class Banks {
     }
     return held
   }
+}
+
+/** Moves a curve to the true edges of underpasses, where it is close to them. */
+function snapped(portals: PortalEdges, curve: number[][], into: number[][], { x0, z0 }: Field, closed: boolean, known: (x: number, z: number) => boolean): { curve: number[][]; parts: Part[] } {
+  const to = curve.map(([x, z], i) => portals.snap(x! + x0, z! + z0, into[i]![0]!, into[i]![1]!, SNAP)), out: number[][] = [], of: Part[] = []
+  // Only whole portals, or the edge would jump in the middle of the road.
+  for (let i = 0; i < to.length;) {
+    const q = to[i]
+    let j = i + 1
+    while (j < to.length && q && to[j]?.mouth === q.mouth && to[j]!.portal === q.portal) j++
+    const last = to[j - 1]
+    if (q && last && Math.hypot(last.x - q.x, last.z - q.z) < (q.portal ? portals.width(q.mouth) * 0.35 : 3)) to.fill(null, i, j)
+    i = j
+  }
+  curve.forEach((p, i) => {
+    const q = to[i], next = to[closed ? (i + 1) % to.length : i + 1]
+    out.push(q ? [q.x - x0, q.z - z0] : p)
+    of.push(q ?? null)
+    if (!q || !next || q.mouth !== next.mouth || q.portal === next.portal) return
+    // From the wall to the portal it goes around a real corner.
+    const [x, z] = portals.corner(q.mouth, (q.x + next.x) / 2, (q.z + next.z) / 2)
+    if (Math.hypot(x - q.x, z - q.z) < SNAP * 2) { out.push([x - x0, z - z0]); of.push(q.portal ? q : next) }
+  })
+  for (const way of [1, -1]) easeEnds(portals, out, of, way, x0, z0, known)
+  const all = closed ? [...out, out[0]!] : out, even = resample(all)
+  if (closed) even.pop()
+  const parts = even.map(([x, z]) => {
+    let best = Infinity, at = 0
+    out.forEach((p, i) => { const d = Math.hypot(p[0]! - x!, p[1]! - z!); if (d < best) { best = d; at = i } })
+    return of[at]!
+  })
+  return { curve: even, parts }
+}
+
+/** How far along the old edge the new one may join it again, in points */
+const REJOIN = 30
+
+/**
+ * Where a wall gets low, the edge of the bank turns away from it at a right
+ * angle. If a street runs above, the edge goes over to the kerb of that street
+ * bit by bit instead. Changes `line` and `of`. `way` is 1 for walls that end
+ * forwards along the line, -1 for the others.
+ */
+function easeEnds(portals: PortalEdges, line: number[][], of: Part[], way: number, x0: number, z0: number, known: (x: number, z: number) => boolean): void {
+  // Both lists are worked on in the direction of the wall, and turned back at the end.
+  if (way < 0) { line.reverse(); of.reverse() }
+  for (let i = 1; i < line.length - 1; i++) {
+    const part = of[i]!
+    if (!part || part.portal || of[i + 1]) continue
+    // Only walls that come from their portal
+    let from = i
+    while (from > 0 && of[from]?.mouth === part.mouth && !of[from]!.portal) from--
+    if (!of[from]?.portal || of[from]!.mouth !== part.mouth) continue
+    let last = i
+    while (last > from + 1 && !portals.onWall(part.mouth, line[last]![0]! + x0, line[last]![1]! + z0)) last--
+    if (last < from + 4) continue
+    const [x, z] = line[last]!, [ax, az] = line[last - 2]!, l = Math.hypot(x! - ax!, z! - az!) || 1
+    let join = last + 1
+    const inside = (k: number) => { const u = portals.above(part.mouth, line[k]![0]! + x0, line[k]![1]! + z0); return !!u && u.k < -1.5 }
+    while (join < line.length && join < last + REJOIN && !inside(join)) join++
+    if (join >= line.length || join >= last + REJOIN) continue
+    const ease = portals.easeOut(part.mouth, x! + x0, z! + z0, (x! - ax!) / l, (z! - az!) / l, known)
+    if (!ease) continue
+    const local = (p: [number, number][]) => p.map(([a, b]) => [a - x0, b - z0])
+    line.splice(last + 1, join - last - 1, ...local(ease.out), ...local(ease.back))
+    of.splice(last + 1, join - last - 1, ...ease.out.map(() => part), ...ease.back.map(() => null))
+    i = last + ease.out.length + ease.back.length
+  }
+  if (way < 0) { line.reverse(); of.reverse() }
+}
+
+/** What a point of an edge belongs to: the portal of a mouth, the wall beside its road, or nothing known */
+type Part = { mouth: number; portal: boolean } | null
+
+/**
+ * The beam above a portal is level. The wall that leads to it can go up or down,
+ * or bend a little, but it has no dents. Without a wall the beam just ends. Changes `level` and `hold`. `tops` is the height
+ * data, `ground` the height right below the edge,
+ * `past` tells which points of a portal are around its corner already, `free` is the space below.
+ */
+function straightTops(portals: PortalEdges, level: number[][], tops: number[][], ground: number[], parts: Part[], past: boolean[], free: number[], hold: number[], closed: boolean): void {
+  const n = parts.length, same = (a: Part, b: Part) => a?.mouth === b?.mouth && a?.portal === b?.portal
+  // Around a closed line, start where one part ends.
+  const from = closed ? Math.max(0, parts.findIndex((p, i) => !same(p, parts[(i + n - 1) % n]!))) : 0, plain = level.map((l) => l[0]!)
+  const runs: { part: Part; at: number[] }[] = []
+  for (let j = 0; j < n; j++) {
+    const i = (from + j) % n, last = runs.at(-1)
+    if (last && same(last.part, parts[i]!)) last.at.push(i)
+    else runs.push({ part: parts[i]!, at: [i] })
+  }
+  // There is always a road below a portal, even where the height data has none.
+  for (const { part, at } of runs) if (part?.portal) for (const i of at) { level[i] = [portals.top(part.mouth)]; hold[i] = 1 }
+  runs.forEach(({ part, at }, r) => {
+    if (part?.portal) return
+    const beside = (by: number) => runs[closed ? (r + by + runs.length) % runs.length : r + by]
+    const before = beside(-1), after = beside(1)
+    if (!part) {
+      // A post between two portals
+      if (before?.part?.portal && after?.part?.portal && at.length < 8) {
+        const a = portals.top(before.part.mouth), b = portals.top(after.part.mouth)
+        at.forEach((i, k) => { level[i] = [a + ((b - a) * (k + 1)) / (at.length + 1)]; hold[i] = 1 })
+      }
+      return
+    }
+    const ahead = after?.part?.portal && after.part.mouth === part.mouth, behind = before?.part?.portal && before.part.mouth === part.mouth
+    if (!ahead && !behind) return
+    const way = ahead ? [...at].reverse() : at, top = portals.top(part.mouth)
+    const road = portals.level(part.mouth), low = (height: (i: number) => number) => {
+      const first = way.slice(0, 4).map(height).sort((a, b) => a - b)
+      return first[first.length >> 1]! < road + (top - road) * WALL
+    }
+    // Both on the edge and behind it, because either one alone can be a slope next to the wall
+    if (low((i) => tops[i]![0]!) && low((i) => ground[i]!)) {
+      const corner = (ahead ? after : before)!.at, around: number[] = []
+      for (const i of ahead ? corner : [...corner].reverse()) { if (!past[i]) break; around.push(i) }
+      for (const i of [...around, ...way.slice(0, FOOT)]) { level[i] = [ground[i]!]; hold[i] = 1 }
+      return
+    }
+    const rise = bend(way.map((i) => tops[i]![0]! - top))
+    const high = way.findLastIndex((i) => free[i]! > 1)
+    way.forEach((i, k) => { level[i] = [top + rise(k + 1)]; if (k <= high) hold[i] = 1 })
+    // Behind its far end the edge goes on as it was.
+    const end = way.at(-1)!, step = ahead ? -1 : 1, off = level[end]![0]! - plain[end]!
+    for (let k = 1; k < EASE; k++) {
+      const i = closed ? (end + step * k + n * EASE) % n : end + step * k
+      if (i < 0 || i >= n || parts[i]) break
+      level[i] = [plain[i]! + off * (1 - k / EASE)]
+    }
+  })
+}
+
+/** The flat curve b * s + c * s * s that fits values at s = 1, 2, 3 and so on best. Values far off count less. */
+function bend(values: number[]): (s: number) => number {
+  const weight = values.map(() => 1), size = values.length
+  let b = 0, c = 0
+  for (let round = 0; round < 8; round++) {
+    let p = 0, q = 0, r = 0, u = 0, v = 0
+    values.forEach((y, i) => {
+      const s = (i + 1) / size, w = weight[i]!
+      p += w * s * s; q += w * s ** 3; r += w * s ** 4; u += w * y * s; v += w * y * s * s
+    })
+    // Short walls are straight.
+    r += size < 12 ? 1e9 : 0.02 * size
+    const det = p * r - q * q || 1e-9
+    b = (u * r - v * q) / det
+    c = (v * p - u * q) / det
+    values.forEach((y, i) => { const s = (i + 1) / size; weight[i] = Math.min(1, DENT_UP / (Math.abs(y - b * s - c * s * s) + 1e-9)) })
+  }
+  return (s) => b * (s / size) + c * (s / size) ** 2
 }
 
 /** Where a bank ends, as lines with a point every metre. */

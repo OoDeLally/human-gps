@@ -1,21 +1,18 @@
 import * as THREE from 'three'
-import type { Edge, Graph } from '../core/graph.ts'
+import type { Graph } from '../core/graph.ts'
 import { noEntries } from '../core/no-entry.ts'
+import { findPlates, onRoad, opposite, PLATE, type Plate } from '../core/plates.ts'
 import { Nearby } from './nearby.ts'
 
 const RADIUS = 130
-const PLATE = 2.7
-/** Signs lean back so they can be read from the camera above. */
-const PLATE_LEAN = -0.75
+/** Height of the middle of a plate above the ground */
+const PLATE_UP = 2.6
+/** A name that runs up or down the screen only turns around once it is clearly upside down. The sine of that angle. */
+const STICK = 0.1
+/** Seconds it takes to change to the plate on the other side of the street */
+const FADE = 0.3
+/** No-entry signs lean back so they can be seen from the camera above. */
 const DISC_LEAN = -0.38
-
-interface Plate {
-  name: string
-  x: number
-  y: number
-  z: number
-  yaw: number
-}
 
 const metal = new THREE.MeshLambertMaterial({ color: 0x5b6166 })
 const post = new THREE.CylinderGeometry(0.08, 0.08, 1)
@@ -27,17 +24,13 @@ function pole(height: number, x: number, z: number): THREE.Mesh {
   return p
 }
 
-/** Would a sign here stand where cars can drive? */
-function onRoad(g: Graph, x: number, z: number): boolean {
-  return g.near(x, z, 20).some((e) => {
-    if (e.tunnel) return false
-    const p = g.project(e, x, z)
-    return p.d < g.kerb(e, p, x, z)
-  })
-}
-
-/** Red street plates at every junction, along both sides of the street they name. */
+/** Red street plates at every junction, on both sides of the street they name. Each panel tilts on its posts towards the camera. */
 export class StreetSigns extends Nearby<Plate> {
+  /** How much of every plate near the car is shown, from 0 to 1 */
+  private shown = new Map<Plate, number>()
+  /** The plates of a pair that were picked last */
+  private readonly picked = new Set<Plate>()
+
   constructor(g: Graph, lift: number) {
     const textures = new Map<string, { map: THREE.CanvasTexture; ratio: number }>()
     const plane = new THREE.PlaneGeometry(1, 1)
@@ -46,56 +39,66 @@ export class StreetSigns extends Nearby<Plate> {
       if (!t) textures.set(s.name, (t = plateTexture(s.name)))
       const board = new THREE.Mesh(plane, new THREE.MeshBasicMaterial({ map: t.map, transparent: true, fog: false }))
       board.scale.set(PLATE * t.ratio, PLATE, 1)
-      board.position.y = 2.6
-      board.rotation.x = PLATE_LEAN
+      board.position.y = PLATE_UP
       board.renderOrder = 5
       const w = (PLATE * t.ratio) / 2 - 0.4
       const o = new THREE.Group()
       o.add(board, pole(2.5, -w, -0.1), pole(2.5, w, -0.1))
       o.position.set(s.x, s.y * lift, s.z)
-      o.rotation.y = s.yaw
+      o.userData.yaw = s.yaw
       return o
     })
   }
-}
 
-function findPlates(g: Graph): Plate[] {
-  const plates: Plate[] = []
-  const byName = new Map<string, Plate[]>()
-  for (let n = 0; n < g.byNode.length; n++) {
-    const arms = g.byNode[n]!.map((id) => g.edges[id]!)
-    if (arms.length < 3 && new Set(arms.map((e) => e.name)).size < 2) continue
-    const named = new Map<string, Edge[]>()
-    for (const e of arms) if (e.name && !e.tunnel) named.set(e.name, [...(named.get(e.name) ?? []), e])
-    for (const [name, own] of named) {
-      own.sort((a, b) => b.len - a.len)
-      const cross = Math.max(4, ...arms.filter((e) => e.name !== name).flatMap((e) => e.sides))
-      const width = PLATE * (0.65 + name.length * 0.25)
-      const mine = byName.get(name) ?? []
-      byName.set(name, mine)
-      for (const side of [1, -1]) for (const e of own) {
-        const out = Math.min(e.len / 2, cross + width / 2 + 7)
-        const s = e.a === n ? out : e.len - out
-        const p = g.pointAt(e, s)
-        // Same compass side of the street on every arm
-        const flip = (e.a === n ? 1 : -1) * side
-        const nx = p.tz * flip, nz = -p.tx * flip
-        // Clear of the road edge, with room for the plate leaning back towards the street.
-        const right = -p.tz * -nx + p.tx * -nz > 0 ? 1 : -1
-        const o = g.room(e, s, right) + 3.4
-        const x = p.x - nx * o, z = p.z - nz * o
-        if (onRoad(g, x, z)) continue
-        const yaw = Math.atan2(nx, nz)
-        // Split junctions and dual carriageways would repeat the same plate.
-        if (mine.some((m) => Math.hypot(m.x - x, m.z - z) < 45 && Math.cos(m.yaw - yaw) > 0.3)) break
-        const plate = { name, x, z, yaw, y: g.heightOn(e, s, x, z) }
-        mine.push(plate)
-        plates.push(plate)
-        break
+  /** Of two plates on both sides of a street, shows only the one across the street from the car. */
+  pick(x: number, z: number, dt: number): void {
+    const before = this.shown
+    this.shown = new Map()
+    for (const p of this.live.keys()) {
+      const q = p.mate
+      if (q) {
+        const now = this.picked.has(p) ? p : this.picked.has(q) ? q : null, one = opposite(p, q, x, z, now)
+        this.picked.delete(one === p ? q : p)
+        this.picked.add(one)
       }
+      const goal = !q || this.picked.has(p) ? 1 : 0, was = before.get(p) ?? goal
+      this.shown.set(p, was + Math.max(-dt / FADE, Math.min(dt / FADE, goal - was)))
     }
   }
-  return plates
+
+  override filter(opacity: ((item: Plate) => number) | null): void {
+    super.filter((p) => (this.shown.get(p) ?? 1) * (opacity ? opacity(p) : 1))
+  }
+
+  /** Tilts every panel to where its name is easiest to read. The posts stay parallel to the street. */
+  face(camera: THREE.Camera): void {
+    const { x, y, z } = camera.position
+    for (const o of this.group.children) {
+      const yaw = o.userData.yaw = upright(o.userData.yaw as number, o.position, camera, !o.userData.seen)
+      o.userData.seen = true
+      o.rotation.y = yaw
+      o.children[0]!.rotation.x = leanTo(yaw, x - o.position.x, y - o.position.y - PLATE_UP, z - o.position.z)
+    }
+  }
+}
+
+/** The lean that turns a panel as far towards a direction as its level axis along the street allows. */
+export const leanTo = (yaw: number, x: number, y: number, z: number): number => -Math.atan2(y, x * Math.sin(yaw) + z * Math.cos(yaw))
+
+/**
+ * The writing runs along the street one way or the other. Turns it around when it
+ * is upside down on screen. Perspective counts: beside the car, a street that
+ * runs straight ahead leans towards the middle of the picture.
+ */
+export function upright(yaw: number, at: THREE.Vector3, camera: THREE.Camera, fresh: boolean): number {
+  const toView = camera.quaternion.clone().invert()
+  const p = new THREE.Vector3(at.x, at.y + PLATE_UP, at.z).sub(camera.position).applyQuaternion(toView)
+  // Behind the camera nobody sees it.
+  if (p.z > -1) return yaw
+  const along = new THREE.Vector3(Math.cos(yaw), 0, -Math.sin(yaw)).applyQuaternion(toView)
+  // Which way a step along the writing moves on screen
+  const right = along.z * p.x - along.x * p.z, up = along.z * p.y - along.y * p.z
+  return right / (Math.hypot(right, up) || 1) < (fresh ? 0 : -STICK) ? yaw + Math.PI : yaw
 }
 
 function plateTexture(name: string) {

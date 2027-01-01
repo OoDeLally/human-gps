@@ -22,6 +22,11 @@ const CELL = 16
 /** A street ends where the ground falls this much below its middle, plus this much per metre to the side */
 const CLIFF = 1
 const SIDE_SLOPE = 0.2
+/** No lane leans as much as this to one side */
+const WALL = 0.25
+/** With this much room on one side of the line, the kerb on the other side can be this close */
+export const ROOMY = 8
+const CLOSE = 1.5
 /** The road into a tunnel is at least this far below a street that crosses it */
 const BELOW = 2
 /** Two levels of the survey that meet this closely are one surface, for example where a street goes onto a bridge */
@@ -414,6 +419,36 @@ export function stopAtCliffs(g: Graph, kerbs: Kerbs): number {
     for (let i = 0; i < AROUND; i++) {
       const a = (i / AROUND) * 2 * Math.PI
       check(kerbs.nodeSlot(node, i), OPEN, y, (o) => [x + Math.cos(a) * o, z + Math.sin(a) * o], (px, pz) => g.heightOn(e, s, px, pz))
+    }
+  }
+  return moved
+}
+
+/**
+ * Where a street runs beside another one on a different level, its kerbs can
+ * reach across the wall between them. Lanes are flat, so they end at any wall.
+ */
+export function stopAtWalls(g: Graph, kerbs: Kerbs): number {
+  let moved = 0
+  for (const e of g.edges) {
+    if (e.bridge || e.tunnel) continue
+    const n = kerbs.samples(e.id)
+    for (let i = 0; i < n; i++) for (const k of [-1, 1]) {
+      const s = (e.len * i) / (n - 1), p = g.pointAt(e, s), slot = kerbs.slot(e.id, i, k), kerb = kerbs.data[slot]! / 10
+      const height = (o: number) => g.heightOn(e, s, p.x - p.tz * k * o, p.z + p.tx * k * o)
+      // The line of a wide street can run right beside a wall below it. It has enough room on the other side.
+      const least = kerbs.data[kerbs.slot(e.id, i, -k)]! / 10 > ROOMY ? CLOSE : LEAST
+      for (let o = 0; o + 0.5 < kerb; o += 0.5) {
+        if (Math.abs(height(o + 0.5) - height(o)) < WALL * 0.5) continue
+        // Closer than this it is the line on the map that is off, and a narrow road would only trap cars.
+        if (o < least && least === LEAST) break
+        const to = Math.max(o, least)
+        if (to >= kerb) break
+        kerbs.data[slot] = Math.round(to * 10)
+        kerbs.data[slot + 1] = Math.min(kerbs.data[slot + 1]!, kerbs.data[slot]! - CAR_HALF * 10)
+        moved++
+        break
+      }
     }
   }
   return moved

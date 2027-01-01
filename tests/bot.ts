@@ -3,12 +3,13 @@ import { expect, it } from 'vitest'
 import { Drive, WORLD_SPEED, wrapAngle } from '../src/core/drive.ts'
 import type { CityData } from '../src/core/format.ts'
 import { Graph } from '../src/core/graph.ts'
+import { unpackHeights } from '../src/core/packed-heights.ts'
 import { Terrain } from '../src/core/terrain.ts'
 import { arrived, randomTrip, score, type Level } from '../src/core/trips.ts'
 
 const data = JSON.parse(readFileSync('public/cities/prague/city.json', 'utf8')) as CityData
 const bin = readFileSync('public/cities/prague/heights.bin')
-export const g = new Graph(data, new Terrain(data.heights, new Int16Array(bin.buffer.slice(bin.byteOffset, bin.byteOffset + bin.byteLength))), readFileSync('public/cities/prague/kerbs.bin'))
+export const g = new Graph(data, new Terrain(data.heights, await unpackHeights(new Uint8Array(bin), data.heights)), readFileSync('public/cities/prague/kerbs.bin'))
 
 function seeded(seed: number) {
   return () => {

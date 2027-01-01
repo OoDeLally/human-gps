@@ -4,11 +4,13 @@ import { WORLD_SPEED, type Drive } from '../core/drive.ts'
 import type { Footbridge } from '../core/format.ts'
 import type { Projection } from '../core/geo.ts'
 import type { Graph } from '../core/graph.ts'
+import { leanOf } from '../core/lean.ts'
 import { fadeEnds, insideness, openness, tunnelOf, type Mouth, type Tunnel } from '../core/portals.ts'
 import { makeCar } from './car.ts'
 import { Blend } from './blend.ts'
 import { Entrances, type Cut } from './entrances.ts'
 import { Footbridges } from './footbridges.ts'
+import { Look } from './look.ts'
 import { photoLoader, RoadColors } from './road-colors.ts'
 import { RoadWalls } from './road-walls.ts'
 import { NoEntrySigns, StreetSigns } from './signs.ts'
@@ -18,10 +20,18 @@ import { TileGround } from './tiles.ts'
 
 const SKY = new THREE.Color(0xb9c4c9)
 const DARK = new THREE.Color(0x14161a)
-/** Locked on purpose. Zooming out would turn the game into a map. */
+/** The normal view. The player can only change it for a moment, or the game would turn into a map. */
 const CAM_UP = 47
 const CAM_BACK = 37
 const CAM_AHEAD = 13
+/** Distance from the car, and angle above the horizon */
+const CAM_FAR = Math.hypot(CAM_UP, CAM_BACK)
+const CAM_TILT = Math.atan2(CAM_UP, CAM_BACK)
+/** Dragging stops at these angles. Lower down it would look across the whole city. */
+const TILT_LEAST = 0.44
+const TILT_MOST = 1.5
+/** A dragged camera stays this far above the ground, in metres on screen */
+const CAM_CLEAR = 8
 /** Signs above a tunnel are gone this much sooner than the hill they stand on */
 const SIGNS_SOONER = 6
 
@@ -43,17 +53,22 @@ export class World {
   private readonly police = makeCar('police')
   private readonly arrow: THREE.Mesh
   private readonly goal: THREE.Mesh
-  private readonly lift: number
+  /** Heights on screen are exaggerated by this much */
+  readonly lift: number
+  /** Empty, for the debug menu to draw in */
+  readonly extra = new THREE.Group()
   private readonly graph: Graph
   private readonly blend = new Blend()
   /** The tunnel the car is in, or was in last */
   private tunnel: Tunnel | null = null
   private fadeEnds: number[] = []
-  /** Direction of the camera, and how far the view has changed to the one inside a tunnel. For the debug menu. */
-  get view(): { yaw: number; inside: number } {
-    return { yaw: this.yaw, inside: this.inside }
+  /** Direction and distance of the camera, and how far the view has changed to the one inside a tunnel. For the debug menu. */
+  get view(): { yaw: number; tilt: number; zoom: number; inside: number } {
+    return { yaw: this.yaw + this.look.yaw, tilt: CAM_TILT + this.look.tilt, zoom: this.look.zoom, inside: this.inside }
   }
 
+  /** What the player drags and zooms with the mouse */
+  readonly look = new Look(TILT_LEAST - CAM_TILT, TILT_MOST - CAM_TILT)
   private inside = 0
   private yaw = 0
   private y = 0
@@ -68,13 +83,13 @@ export class World {
     this.graph = graph
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, stencil: true })
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2))
-    this.ground = new TileGround(proj, graph.terrain, city.imagery.url, city.imagery.maxZoom, this.lift)
+    this.ground = new TileGround(proj, graph, city.imagery.url, city.imagery.maxZoom, this.lift)
     this.signs = new StreetSigns(graph, this.lift)
     this.noEntry = new NoEntrySigns(graph, this.lift)
-    this.walls = new RoadWalls(this.lift)
+    this.walls = new RoadWalls(graph, this.lift)
     const colors = new RoadColors(graph, proj, photoLoader(city.imagery.url))
     this.structures = new Structures(graph, this.lift, colors, this.ground.car)
-    this.entrances = new Entrances(graph, this.lift, colors, this.structures)
+    this.entrances = new Entrances(graph, this.lift, colors, this.structures, this.ground.banks)
     this.footbridges = new Footbridges(footbridges, graph, proj, this.lift, photoLoader(city.imagery.url), city.imagery.maxZoom, this.ground.car)
 
     // Flat ground ends up at the photo's own brightness. Slopes get lighter or darker.
@@ -100,7 +115,7 @@ export class World {
     )
     this.goal.visible = false
     this.police.root.visible = false
-    this.scene.add(this.ground.group, this.signs.group, this.noEntry.group, this.structures.group, this.entrances.group, this.footbridges.group, this.walls.mesh, this.skids.mesh, this.taxi.root, this.police.root, this.arrow, this.goal)
+    this.scene.add(this.ground.group, this.signs.group, this.noEntry.group, this.structures.group, this.entrances.group, this.footbridges.group, this.walls.mesh, this.skids.mesh, this.taxi.root, this.police.root, this.arrow, this.goal, this.extra)
     this.resize()
     addEventListener('resize', () => this.resize())
   }
@@ -108,6 +123,7 @@ export class World {
   /** Next frame jumps to the car instead of gliding there. */
   cut(): void {
     this.fresh = true
+    this.look.reset()
     this.skids.update(false, 0, 0, 0, 0)
   }
 
@@ -143,8 +159,7 @@ export class World {
     this.pitch += (Math.atan(d.grade * this.lift) - this.pitch) * ease(6)
     // Lean with ground that is higher on one side, or the wheels there disappear.
     const sx = Math.cos(d.heading), sz = Math.sin(d.heading)
-    const side = (o: number) => this.graph.heightOn(d.edge, d.along, d.x + sx * o, d.z + sz * o)
-    const bank = Math.atan(((side(1.5) - side(-1.5)) / 3) * this.lift)
+    const bank = Math.atan(leanOf(this.graph, d.edge, d.along, d.x, d.z, sx, sz) * this.lift)
     this.roll += (bank + steer * Math.min(1, Math.abs(d.speed) / 18) * 0.05 - this.roll) * ease(6)
     this.fresh = false
 
@@ -156,9 +171,18 @@ export class World {
     for (const f of t.front) f.rotation.y = -d.wheelAngle
     t.brakes.color.setHex(braking ? 0xff2a1f : 0x7a1414)
 
-    const fx = Math.sin(this.yaw), fz = -Math.cos(this.yaw)
-    this.camera.position.set(d.x - fx * CAM_BACK, this.y + CAM_UP, d.z - fz * CAM_BACK)
-    this.camera.lookAt(d.x + fx * CAM_AHEAD, this.y, d.z + fz * CAM_AHEAD)
+    this.look.update(dt)
+    const { yaw, tilt, zoom } = this.view, fx = Math.sin(yaw), fz = -Math.cos(yaw)
+    const far = CAM_FAR * zoom, aim = CAM_AHEAD * zoom
+    const back = Math.cos(tilt) * far, cx = d.x - fx * back, cz = d.z - fz * back
+    this.camera.position.set(cx, this.y + Math.sin(tilt) * far, cz)
+    // Dragged or zoomed next to a hill it would end up inside of it. Comes in softly, and a tunnel is always below a hill.
+    const dragged = d.edge.tunnel ? 0 : Math.min(1, Math.hypot(this.look.yaw, this.look.tilt, Math.log(zoom)) / 0.3)
+    if (dragged) {
+      const { terrain } = this.graph, ground = (terrain.bank(cx, cz) ?? terrain.at(cx, cz)) * this.lift + CAM_CLEAR
+      this.camera.position.y += Math.max(0, ground - this.camera.position.y) * dragged
+    }
+    this.camera.lookAt(d.x + fx * aim, this.y, d.z + fz * aim)
 
     if (d.edge.tunnel && !this.tunnel?.edges.includes(d.edge)) {
       this.tunnel = tunnelOf(this.graph, d.edge)
@@ -174,8 +198,10 @@ export class World {
     const ahead = 40 + Math.max(0, d.speed) * 2.5
     this.ground.update(d.x + fx * ahead, d.z + fz * ahead)
     this.signs.update(d.x + fx * 25, d.z + fz * 25)
+    this.signs.pick(d.x, d.z, dt)
+    this.signs.face(this.camera)
     this.noEntry.update(d.x + fx * 25, d.z + fz * 25)
-    this.walls.update(d, this.y)
+    this.walls.update(d, this.y, d.edge.tunnel && this.tunnel ? this.mouths(this.tunnel, d) : null, dt)
     this.skids.update(d.skidding, d.x, this.y, d.z, d.heading)
     const photos = this.ground.photos()
     this.structures.update(d.x, d.z, d.y, d.edge, photos, d.edge.tunnel)

@@ -7,6 +7,8 @@ export interface HeightMeta {
   h: number
   /** Number of grid cells that come with a sharper copy, see `Terrain` */
   sharp?: number
+  /** Steps per metre of the heights in sharp cells, 10 if left out. The points are so close that 10 would make roads bumpy. */
+  fine?: number
   /** Number of cells that also keep the ground above a road, see `Terrain.bank` */
   banks?: number
 }
@@ -29,7 +31,8 @@ export const SHARP_SIZE = 2 + SIDE * SIDE
  */
 export class Terrain {
   readonly meta: HeightMeta
-  private readonly data: Int16Array
+  /** See `packHeights` for how it is stored */
+  readonly data: Int16Array
   /** Grid cell to the position of its first sharp height */
   private readonly sharp = new Map<number, number>()
   private readonly banks = new Map<number, number>()
@@ -67,15 +70,10 @@ export class Terrain {
     const fz = Math.min(h - 1.001, Math.max(0, (z - z0) / dz))
     const i = Math.floor(fx), j = Math.floor(fz)
     const first = cells.get(j * w + i)
-    if (first === undefined) return this.mix(j * w + i, w, fx - i, fz - j)
+    if (first === undefined) return this.mix(j * w + i, w, fx - i, fz - j) / 10
     const u = (fx - i) * SPLIT, v = (fz - j) * SPLIT
     const a = Math.min(SPLIT - 1, Math.floor(u)), b = Math.min(SPLIT - 1, Math.floor(v))
-    return this.mix(first + b * SIDE + a, SIDE, u - a, v - b)
-  }
-
-  /** The file format of heights.bin */
-  bytes(): Uint8Array {
-    return new Uint8Array(this.data.buffer, this.data.byteOffset, this.data.byteLength)
+    return this.mix(first + b * SIDE + a, SIDE, u - a, v - b) / (this.meta.fine ?? 10)
   }
 
   /** Whether a square touches sharp cells, so it needs a finer mesh. */
@@ -91,6 +89,6 @@ export class Terrain {
   /** Bilinear mix of the four heights starting at `o`. */
   private mix(o: number, row: number, u: number, v: number): number {
     const d = this.data
-    return ((d[o]! * (1 - u) + d[o + 1]! * u) * (1 - v) + (d[o + row]! * (1 - u) + d[o + row + 1]! * u) * v) / 10
+    return (d[o]! * (1 - u) + d[o + 1]! * u) * (1 - v) + (d[o + row]! * (1 - u) + d[o + row + 1]! * u) * v
   }
 }

@@ -1,7 +1,9 @@
 import * as THREE from 'three'
 import { Banks, HANGS_AT } from '../core/banks.ts'
+import type { Graph } from '../core/graph.ts'
+import { PortalEdges } from '../core/portal-edges.ts'
 import type { Projection } from '../core/geo.ts'
-import type { Mouth } from '../core/portals.ts'
+import { HALFWAY, OUTSIDE, type Mouth } from '../core/portals.ts'
 import type { Cut } from './entrances.ts'
 import { halo } from './halo.ts'
 import { MERGE } from './structures.ts'
@@ -25,8 +27,15 @@ export const TUNNEL_MARK = 1
 /** Tiles hang down this far at their edges. Neighbours can be finer or coarser, which leaves gaps between them on a slope. */
 const RIM = 5
 /** Thickness of the edge of a bank above a road, in metres on screen */
-const LIP = 1.6
+export const LIP = 1.6
+/** It gets thinner where there is little free space below, and ends at this much */
+const THIN = 0.5
 const CONCRETE = 0xb9b7b0
+/** Ground this steep starts to count as a wall, and fully does from the second on. Slopes as they are on screen. */
+const WALL_FROM = '0.6'
+const WALL_TO = '1.1'
+/** A wall gets the average colour of the photo this far around, in metres */
+const PLAIN_OVER = '4.0'
 
 /** Ground: the surface to drive on. Bank: what hangs over it at a tunnel mouth. Veil: the ground again, faintly on top of a tunnel road. */
 type Layer = 'ground' | 'bank' | 'veil'
@@ -100,6 +109,8 @@ export class TileGround {
     portals: { value: Array.from({ length: MAX_PORTALS }, () => new THREE.Vector4()) },
     /** Reach of the road to the left and right, seen when driving out, and its height at each mouth */
     portalSizes: { value: Array.from({ length: MAX_PORTALS }, () => new THREE.Vector3()) },
+    /** Left and right `HALFWAY` and `OUTSIDE` metres in front of each mouth */
+    portalsBeyond: { value: Array.from({ length: MAX_PORTALS }, () => new THREE.Vector4()) },
     portalCount: { value: -1 },
     /** Points along the tube: x, height, z, radius */
     tube: { value: Array.from({ length: MAX_TUBE }, () => new THREE.Vector4()) },
@@ -110,6 +121,7 @@ export class TileGround {
     entranceSizes: { value: Array.from({ length: MAX_ENTRANCES }, () => new THREE.Vector4()) },
     /** Colour of the road, and its height at the mouth */
     entranceColors: { value: Array.from({ length: MAX_ENTRANCES }, () => new THREE.Vector4()) },
+    entrancesBeyond: { value: Array.from({ length: MAX_ENTRANCES }, () => new THREE.Vector4()) },
     entranceCount: { value: 0 },
     cutting: { value: true },
     car: { value: new THREE.Vector3() },
@@ -129,15 +141,15 @@ export class TileGround {
 
   private readonly proj: Projection
   private readonly terrain: Terrain
-  private readonly banks: Banks
+  readonly banks: Banks
   private readonly url: string
   private readonly maxZoom: number
   private readonly lift: number
 
-  constructor(proj: Projection, terrain: Terrain, url: string, maxZoom: number, exaggeration: number) {
+  constructor(proj: Projection, g: Graph, url: string, maxZoom: number, exaggeration: number) {
     this.proj = proj
-    this.terrain = terrain
-    this.banks = new Banks(terrain)
+    this.terrain = g.terrain
+    this.banks = new Banks(g.terrain, new PortalEdges(g))
     this.url = url
     this.maxZoom = maxZoom
     this.lift = exaggeration
@@ -182,6 +194,7 @@ export class TileGround {
     near.forEach((p, i) => {
       this.cut.portals.value[i]!.set(p.x, p.z, p.nx, p.nz)
       this.cut.portalSizes.value[i]!.set(p.left, p.right, p.y * this.lift)
+      this.cut.portalsBeyond.value[i]!.set(...p.halfway, ...p.outside)
     })
     this.cut.portalCount.value = portals ? near.length : -1
   }
@@ -194,6 +207,7 @@ export class TileGround {
       this.cut.entrances.value[i]!.set(c.x, c.z, c.nx, c.nz)
       this.cut.entranceSizes.value[i]!.set(c.left, c.right, c.below ?? -1, c.length)
       this.cut.entranceColors.value[i]!.set(...c.color, c.level)
+      this.cut.entrancesBeyond.value[i]!.set(...c.halfway, ...c.outside)
     })
     this.cut.entranceCount.value = near.length
   }
@@ -240,14 +254,15 @@ export class TileGround {
     m.onBeforeCompile = (s) => {
       Object.assign(s.uniforms, this.cut)
       s.vertexShader = s.vertexShader
-        .replace('#include <common>', '#include <common>\nvarying vec3 groundPos;\nattribute vec2 under;\nattribute float rim;\nvarying vec2 covered;\nvarying float hanging;')
-        .replace('#include <begin_vertex>', '#include <begin_vertex>\ngroundPos = position;\ncovered = under;\nhanging = rim;')
+        .replace('#include <common>', '#include <common>\nvarying vec3 groundPos;\nattribute vec2 under;\nattribute float rim;\nvarying vec2 covered;\nvarying float hanging;\nvarying float steep;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\ngroundPos = position;\ncovered = under;\nhanging = rim;\nsteep = length(normal.xz) / max(0.05, normal.y);')
       // Same shape as openness() in core/portals.ts
       s.fragmentShader = s.fragmentShader
         .replace('#include <common>', `#include <common>
           varying vec3 groundPos;
           varying vec2 covered;
           varying float hanging;
+          varying float steep;
           uniform vec3 car;
           uniform float dark;
           uniform vec3 night;
@@ -262,11 +277,36 @@ export class TileGround {
           uniform int entranceCount;
           uniform bool cutting;
           uniform vec3 portalSizes[${MAX_PORTALS}];
+          uniform vec4 portalsBeyond[${MAX_PORTALS}];
+          uniform vec4 entrancesBeyond[${MAX_ENTRANCES}];
+          // How much a spot belongs to the road at a mouth: out is metres in front of it, off is the height above the road.
+          float onLane(float out_, float side, float off, vec2 size, vec4 beyond) {
+            size = out_ < ${HALFWAY}.0 ? mix(size, beyond.xy, max(0.0, out_) / ${HALFWAY}.0) : mix(beyond.xy, beyond.zw, min(1.0, (out_ - ${HALFWAY}.0) / ${OUTSIDE - HALFWAY}.0));
+            float past = max(side - size.y, -side - size.x);
+            // Narrow right at the mouth, where the walls of the tunnel end.
+            float lit = out_ > -0.3 ? 1.0 - smoothstep(0.0, mix(0.2, 1.5, clamp(out_ / ${HALFWAY}.0, 0.0, 1.0)), past) : 1.0 - smoothstep(0.0, 1.5, past + 1.5);
+            // It ends softly, or the bumps of a slope beside the road would show as its edge.
+            return out_ < 0.0 ? lit : lit * (1.0 - smoothstep(0.7, 1.5, abs(off))) * (1.0 - smoothstep(${OUTSIDE - 3}.0, ${OUTSIDE}.0, out_));
+          }
           ${bank ? '' : `
           uniform sampler2D patches[${MAX_PATCHES}];
           uniform vec4 patchBoxes[${MAX_PATCHES}];
           uniform vec2 patchSizes[${MAX_PATCHES}];`}`)
         .replace('#include <map_fragment>', `#include <map_fragment>
+          ${map && !veil ? `
+          // From straight above, a wall is just a thin line in the photo. Stretched over its whole height that looks torn, so
+          // walls get the plain colour around them. Green slopes keep the photo.
+          float wall = smoothstep(${WALL_FROM}, ${WALL_TO}, steep);
+          if (wall > 0.0) {
+            float size = float(textureSize(map, 0).x), metre = length(vec2(dFdx(vMapUv.x), dFdy(vMapUv.x))) / max(1e-6, length(vec2(dFdx(groundPos.x), dFdy(groundPos.x))));
+            // Less far across the edge of a tile, because the next one is another picture. So both have the same colour there.
+            vec2 reach = min(vec2(${PLAIN_OVER} * metre), min(vMapUv, 1.0 - vMapUv));
+            vec3 plain = vec3(0.0);
+            for (int i = -2; i <= 2; i++) for (int j = -2; j <= 2; j++)
+              plain += textureLod(map, vMapUv + vec2(i, j) * 0.5 * reach, max(0.0, log2(size * metre * 0.8))).rgb / 25.0;
+            float green = (plain.g - max(plain.r, plain.b)) / max(plain.g, 0.001);
+            diffuseColor.rgb = mix(diffuseColor.rgb, plain, wall * (1.0 - smoothstep(0.03, 0.12, green)));
+          }` : ''}
           ${bank ? '' : Array.from({ length: MAX_PATCHES }, (_, i) => `{
             vec2 d = groundPos.xz - patchBoxes[${i}].xy, u = patchBoxes[${i}].zw;
             vec2 q = vec2(dot(d, u), d.y * u.x - d.x * u.y) / max(patchSizes[${i}], vec2(0.001));
@@ -296,7 +336,7 @@ export class TileGround {
             if (size.z > 0.0) { if (between && groundPos.y < size.z) discard; }
             ${bank ? '' : `
             // A little wider, because the edge of the bank is smoother than the slope below it.
-            else if (between && covered.y > -3.0 && over < 2.5) discard;
+            else if (between && covered.y > -4.5 && over < 7.0) discard;
             else if (covered.y > 0.1 && side > -size.x - 3.0 && side < size.y + 3.0) discard;`}
           }
           ${bank ? `
@@ -329,7 +369,7 @@ export class TileGround {
             }
             for (int i = 0; i < ${MAX_TUBE}; i++) {
               if (i >= tubeCount) break;
-              if (groundPos.y > tube[i].y + 3.0 && distance(groundPos.xz, tube[i].xz) < tube[i].w) open = 0.0;
+              open = min(open, max(1.0 - smoothstep(2.0, 4.0, groundPos.y - tube[i].y), smoothstep(tube[i].w, tube[i].w + 8.0, distance(groundPos.xz, tube[i].xz))));
             }
             ${bank ? '' : '// Below a bank there is only made up ground.\nopen *= 1.0 - covered.x;'}
             ${veil ? `diffuseColor.a = ${ABOVE_ROAD} * dark * (1.0 - open);` : `
@@ -341,8 +381,8 @@ export class TileGround {
               vec2 d = groundPos.xz - portals[i].xy;
               float along = dot(d, portals[i].zw);
               float side = d.y * portals[i].z - d.x * portals[i].w;
-              if (along > -${MERGE + 2}.0 && along < 12.0 && abs(groundPos.y - portalSizes[i].z) < (along < 0.0 ? 0.2 : 1.5)) {
-                float lit = 1.0 - smoothstep(0.0, 1.5, max(side - portalSizes[i].y, -side - portalSizes[i].x) + (along > -0.3 ? 0.0 : 1.5));
+              if (along > -${MERGE + 2}.0 && along < ${OUTSIDE}.0 && abs(groundPos.y - portalSizes[i].z) < (along < 0.0 ? 0.2 : 1.5)) {
+                float lit = onLane(along, side, groundPos.y - portalSizes[i].z, portalSizes[i].xy, portalsBeyond[i]);
                 open = max(open, lit);
                 if (along > -0.3) front = max(front, lit);
               }
@@ -352,8 +392,8 @@ export class TileGround {
               vec2 d = groundPos.xz - entrances[i].xy;
               float into = dot(d, entrances[i].zw);
               float side = d.y * entrances[i].z - d.x * entrances[i].w;
-              if (into > -20.0 && into < ${MERGE + 2}.0 && abs(groundPos.y - entranceColors[i].w) < (into > 0.0 ? 0.2 : 1.5)) {
-                float lit = 1.0 - smoothstep(0.0, 1.5, max(side - entranceSizes[i].y, -side - entranceSizes[i].x) + (into < 0.3 ? 0.0 : 1.5));
+              if (into > -${OUTSIDE}.0 && into < ${MERGE + 2}.0 && abs(groundPos.y - entranceColors[i].w) < (into > 0.0 ? 0.2 : 1.5)) {
+                float lit = onLane(-into, side, groundPos.y - entranceColors[i].w, entranceSizes[i].xy, entrancesBeyond[i]);
                 open = max(open, lit);
                 if (into < 0.3) front = max(front, lit);
               }
@@ -514,8 +554,8 @@ export class TileGround {
       }
       // Without free space below, the edge lies on the ground and needs no lip.
       const [a, b] = edge
-      if (a && b && Math.max(a.gap, b.gap) > 1) {
-        const low = (q: Point) => q.y - Math.min(LIP, Math.max(0, q.gap * lift))
+      if (a && b && Math.max(a.gap, b.gap) > THIN) {
+        const low = (q: Point) => q.y - Math.min(LIP, Math.max(0, (q.gap - THIN) * 1.5 * lift))
         lip.push(a.x, a.y, a.z, a.x, low(a), a.z, b.x, b.y, b.z, b.x, b.y, b.z, a.x, low(a), a.z, b.x, low(b), b.z)
       }
     }

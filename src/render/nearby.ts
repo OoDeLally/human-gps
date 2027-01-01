@@ -9,7 +9,7 @@ interface Spot {
 export class Nearby<T extends Spot> {
   readonly group = new THREE.Group()
   private readonly cells = new Map<string, T[]>()
-  private readonly live = new Map<T, THREE.Object3D>()
+  protected readonly live = new Map<T, THREE.Object3D>()
   private readonly radius: number
   private readonly max: number
   private readonly build: (item: T) => THREE.Object3D

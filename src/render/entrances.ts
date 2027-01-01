@@ -1,7 +1,9 @@
 import * as THREE from 'three'
-import { bankAt, HANGS_AT } from '../core/banks.ts'
+import { bankAt, HANGS_AT, type Banks } from '../core/banks.ts'
 import type { Edge, Graph } from '../core/graph.ts'
 import { CAR_HALF } from '../core/outline.ts'
+import { HALFWAY, OUTSIDE, reachOutside } from '../core/portals.ts'
+import { LIP } from './tiles.ts'
 import type { RoadColors } from './road-colors.ts'
 import { MERGE, RAIL, Shape, type Rgb, type Structures } from './structures.ts'
 
@@ -36,6 +38,9 @@ export interface Cut {
   /** Reach to both sides, seen when driving in */
   left: number
   right: number
+  /** The same in front of the mouth, `HALFWAY` and `OUTSIDE` metres out */
+  halfway: [left: number, right: number]
+  outside: [left: number, right: number]
   /**
    * Ground below this height goes, already exaggerated. Null where a bank hangs over
    * the road: then the ground below that bank goes, however high it is.
@@ -77,8 +82,11 @@ export class Entrances {
 
   private readonly colors: RoadColors
   private readonly structures: Structures
+  /** The banks as they are drawn */
+  private readonly banks: Banks
 
-  constructor(g: Graph, exaggeration: number, colors: RoadColors, structures: Structures) {
+  constructor(g: Graph, exaggeration: number, colors: RoadColors, structures: Structures, banks: Banks) {
+    this.banks = banks
     this.g = g
     this.colors = colors
     this.structures = structures
@@ -166,12 +174,20 @@ export class Entrances {
     /** Free height at the side of the lanes. In front of a bank there is no wall at all. */
     const height = (s: number, o: number) => {
       if (!banked) return open
-      const b = bank(s, o)
+      const p = g.pointAt(e, along(s)), px = p.x - p.tz * k * o, pz = p.z + p.tx * k * o
+      // The edge of the bank can run right along this wall, a little further out. Then it goes up to that edge.
+      const out = Math.sign(o) * k, near = [0, 0.5, 1].map((d) => this.banks.at(px - p.tz * out * d, pz + p.tx * out * d))
+      const b = near.find((v) => v && v.rise >= HANGS_AT) ?? near[0]
       if (b ? b.rise < HANGS_AT : s < edge) return 0.5
       // Never through the ground above, not even on a steep slope
-      const p = g.pointAt(e, along(s)), px = p.x - p.tz * k * o, pz = p.z + p.tx * k * o
-      const above = Math.min(...[[0, 0], [2, 0], [-2, 0], [0, 2], [0, -2]].map(([a, c]) => g.terrain.bank(px + a!, pz + c!) ?? g.terrain.at(px + a!, pz + c!)))
-      return Math.max(0.5, Math.min(TALL, above - floor(s) - 0.3))
+      const above = Math.min(...[[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]].flatMap(([a, c]) => {
+        const v = this.banks.at(px + a!, pz + c!)
+        return v ? (v.rise < HANGS_AT ? [b?.top ?? v.top] : [v.top]) : [g.terrain.bank(px + a!, pz + c!) ?? g.terrain.at(px + a!, pz + c!)]
+      }))
+      // The concrete edge hangs down right beside the wall, and must not be covered by it.
+      // This mesh is drawn in front of things up to a metre closer, so that counts too.
+      const under = near[0] && near[0].rise < HANGS_AT + 1 ? LIP / lift - 0.15 : 0.1
+      return Math.max(0.5, Math.min(TALL, above - floor(s) - under))
     }
     // Ground behind and below everything, or the sky shows where the slope was removed.
     // It comes first, because the road on top is see-through at the start.
@@ -193,8 +209,11 @@ export class Entrances {
     }
 
     let last: number[] | null = null
-    for (let i = 0; i <= steps; i++) {
-      const s = (i / steps) * deep, l = -reach(s, -1), r = reach(s, 1)
+    // Close together at the mouth, because the walls go up in one step below the edge of the bank.
+    const rows = Array.from({ length: steps + 1 }, (_, i) => (i / steps) * deep)
+    if (banked) for (let s = 0.2; s < Math.min(deep, CUT / 2); s += 0.2) rows.push(s)
+    for (const s of rows.sort((a, b) => a - b)) {
+      const l = -reach(s, -1), r = reach(s, 1)
       const color = this.colors.at(e, along(s))
       const now = [inside(s, l, 0.05, color, true), inside(s, r, 0.05, color, true)]
       for (const [o, side] of [[l, -1], [r, 1]] as const)
@@ -207,6 +226,20 @@ export class Entrances {
         }
       }
       last = now
+    }
+    // The opening can be wider than the lanes. Beside them the portal is closed.
+    if (banked) for (const side of [-1, 1]) {
+      let last: [number, number] | null = null
+      for (let w = 0; w <= 6; w += 0.5) {
+        const o = side * (reach(0, side) + w)
+        let s = 0
+        while (s < CUT / 2 && (this.banks.at(x + nx * s - nz * o, z + nz * s + nx * o)?.rise ?? 0) < HANGS_AT) s += 0.1
+        if (s >= CUT / 2 || s < 0.1 || shared(s, side)) break
+        const px = x + nx * (s + 0.1) - nz * o, pz = z + nz * (s + 0.1) + nx * o, top = this.banks.at(px, pz)!.top * lift - 0.1
+        const now: [number, number] = [shape.point(px, level * lift - 0.3, pz, CONCRETE), shape.point(px, top, pz, CONCRETE)]
+        if (last) shape.quad(last[0], last[1], now[0], now[1])
+        last = now
+      }
     }
     // The end is black, so nothing behind it shows through.
     if (last && (deep === DEPTH || !through)) {
@@ -241,6 +274,8 @@ export class Entrances {
 
     const mesh = new THREE.Mesh(shape.build(), this.material)
     mesh.renderOrder = 1
-    return { cut: { x, z, nx, nz, left: left - 0.1, right: right - 0.1, below: banked ? null : top * lift + 0.45, length: back, level: level * lift, color: this.colors.at(e, along(0)) }, mesh, stamp: this.colors.stamp(e) }
+    // Seen when driving in, so the sides are swapped.
+    const beyond = (far: number): [number, number] => { const [l, r] = reachOutside(g, e, fromA ? e.a : e.b, far); return [r, l] }
+    return { cut: { x, z, nx, nz, left: left - 0.1, right: right - 0.1, halfway: beyond(HALFWAY), outside: beyond(OUTSIDE), below: banked ? null : top * lift + 0.45, length: back, level: level * lift, color: this.colors.at(e, along(0)) }, mesh, stamp: this.colors.stamp(e) }
   }
 }

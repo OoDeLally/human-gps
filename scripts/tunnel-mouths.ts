@@ -1,5 +1,7 @@
 import type { Edge, Graph } from '../src/core/graph.ts'
 import { CAR_HALF } from '../src/core/outline.ts'
+import { cellsToLevel, levelRoads } from './level-roads.ts'
+import { smoothWalls } from './smooth-walls.ts'
 import { bridgeEnds, cellsNear } from './bridge-ends.ts'
 import { SHARP_SIZE, SPLIT, Terrain, type HeightMeta } from '../src/core/terrain.ts'
 
@@ -7,14 +9,42 @@ import { SHARP_SIZE, SPLIT, Terrain, type HeightMeta } from '../src/core/terrain
 const RADIUS = 60
 /** Width of the ring where sharp ground fades into the normal grid */
 const FADE = 20
+/** Further away, sharp ground is used where the normal grid puts the road itself off by more than this. That is mostly beside retaining walls. */
+const BLURRED = 0.6
+/** The detailed ground is loaded for roads up to this far from a mouth. By then a road out of a tunnel is level with the street beside it. */
+const REACH = 150
+/**
+ * Where a road would get steeper by more than this, the detailed ground shows something else, like a pit below a bridge the map does not have.
+ * Its middle is also lower by more than this many metres. A street right on top of a wall is not.
+ */
+const ROUGHER = 0.25
+const PIT = 1
 /** The flat part reaches this far past the edge of the road, so the slope doesn't cut into the glow along it */
 const MARGIN = 5.6
+/** Further out there is no edge of a bank to hide it, and a wide one would be a ditch below the street next to it */
+const NARROW = 2.5
+/** It gets narrower between these distances from the mouth */
+const WIDE_TO = 10
+const NARROW_FROM = 20
+/** The cut ends bit by bit over this distance, or the slope beside the road would jump */
+const RUN_OUT = 16
 /** Length of road in front of a mouth that gets checked for a false climb */
 const APPROACH = 40
 /** Steepest climb towards a mouth that is still believed */
 const STEEPEST = 0.04
 /** The cut goes this far into the tunnel, so the nose of the car never touches the slope above */
 const INTO = 5
+/** Ground above an underpass is at least this far above its road. Lower spots are pits, where the scan fell through to the road. */
+const ROOF = 3.2
+/** The sides of a pit go up to about here */
+const RIM = 4.8
+/** Only underpasses up to this length, and only if no more than this share of their roof is missing */
+const UNDERPASS = 90
+const MISSING = 0.65
+/** The roof of an underpass starts this far behind its mouth. Closer the scan only has the slope up to it. */
+const ROOF_FROM = 4
+/** A pit can reach this far past the kerbs of the underpass */
+const PIT_SIDE = 3
 /** From this depth on, the ground above a cut is kept as well */
 const DEEP = 2
 
@@ -50,14 +80,80 @@ export function cellsAround(mouths: Mouth[], m: HeightMeta): [number, number][] 
   return [...out.values()]
 }
 
+/** Grid cells [column, row] on and beside the roads around the mouths, where detailed ground can matter. */
+export function cellsOnRoads(g: Graph, mouths: Mouth[]): [number, number][] {
+  const m = g.terrain.meta, out = new Map<number, [number, number]>()
+  for (const p of mouths) for (const e of g.near(p.x, p.z, REACH)) {
+    if (e.tunnel || e.bridge) continue
+    for (let s = 0; s <= e.len; s += m.dx / 2) {
+      const q = g.pointAt(e, s)
+      if (Math.hypot(q.x - p.x, q.z - p.z) > REACH) continue
+      const i = Math.floor((q.x - m.x0) / m.dx), j = Math.floor((q.z - m.z0) / m.dz)
+      for (let b = Math.max(0, j - 2); b <= Math.min(m.h - 2, j + 2); b++) for (let a = Math.max(0, i - 2); a <= Math.min(m.w - 2, i + 2); a++) out.set(b * m.w + a, [a, b])
+    }
+  }
+  return [...out.values()]
+}
+
+/** Cells on roads where the normal grid blurs the ground, with one more cell all around. Only where `sharp` knows the detailed ground. */
+function blurredCells(g: Graph, sharp: (gi: number, gj: number) => number | null): Map<number, [number, number]> {
+  const { terrain } = g, m = terrain.meta, blurred = new Set<number>(), wrong = new Set<number>()
+  const fineAt = (x: number, z: number) => {
+    const u = ((x - m.x0) / m.dx) * SPLIT, v = ((z - m.z0) / m.dz) * SPLIT, i = Math.floor(u), j = Math.floor(v)
+    const [a, b, c, d] = [sharp(i, j), sharp(i + 1, j), sharp(i, j + 1), sharp(i + 1, j + 1)]
+    return a == null || b == null || c == null || d == null ? terrain.at(x, z) : (a * (1 - u + i) + b * (u - i)) * (1 - v + j) + (c * (1 - u + i) + d * (u - i)) * (v - j)
+  }
+  for (const e of g.edges) {
+    if (e.tunnel || e.bridge) continue
+    for (let s = 0; s <= e.len; s += 3) {
+      const p = g.pointAt(e, s), i = Math.floor((p.x - m.x0) / m.dx), j = Math.floor((p.z - m.z0) / m.dz)
+      if (sharp(i * SPLIT, j * SPLIT) === null) continue
+      // Across and along the lanes
+      const steep = (at: (x: number, z: number) => number, x: number, z: number) => Math.abs(at(p.x + x, p.z + z) - at(p.x - x, p.z - z)) / 2 / Math.hypot(x, z)
+      const rougher = fineAt(p.x, p.z) < terrain.at(p.x, p.z) - PIT && [[-p.tz * 1.5, p.tx * 1.5], [p.tx * 3, p.tz * 3]].some(([x, z]) => {
+        const now = steep(fineAt, x!, z!)
+        return now > ROUGHER && now > steep((a, b) => terrain.at(a, b), x!, z!) + ROUGHER
+      })
+      if (rougher) for (let b = -2; b <= 2; b++) for (let a = -2; a <= 2; a++) wrong.add((j + b) * m.w + i + a)
+      for (let o = -g.room(e, s, -1); o <= g.room(e, s, 1); o += 1) {
+        const x = p.x - p.tz * o, z = p.z + p.tx * o
+        if (Math.abs(fineAt(x, z) - terrain.at(x, z)) < BLURRED) continue
+        const a = Math.floor((x - m.x0) / m.dx), b = Math.floor((z - m.z0) / m.dz)
+        if (a > 0 && b > 0 && a < m.w - 2 && b < m.h - 2) blurred.add(b * m.w + a)
+      }
+    }
+  }
+  const out = new Map<number, [number, number]>()
+  for (const k of blurred) for (let b = -1; b <= 1; b++) for (let a = -1; a <= 1; a++) out.set(k + b * m.w + a, [(k % m.w) + a, Math.floor(k / m.w) + b])
+  for (const k of wrong) out.delete(k)
+  return out
+}
+
+/** Points of sharp cells that are not about level. The others cannot be next to a wall. */
+function steepPoints(t: Terrain): number[] {
+  const { w, h, sharp = 0, banks = 0, fine = 10 } = t.meta, out = new Set<number>()
+  for (let c = 0; c < sharp + banks; c++) {
+    const o = w * h + c * SHARP_SIZE, i = t.data[o]!, j = t.data[o + 1]!, cell = t.data.subarray(o + 2, o + SHARP_SIZE)
+    if (Math.max(...cell) - Math.min(...cell) < 0.5 * fine) continue
+    for (let b = 0; b <= SPLIT; b++) for (let a = 0; a <= SPLIT; a++) out.add((j * SPLIT + b) * w * SPLIT + i * SPLIT + a)
+  }
+  return [...out]
+}
+
+/** Steps per metre. Heights in Prague go up to about 400 m, and the file has room for 32767 steps. */
+const FINE = 50
+
 /**
- * Adds sharp cells around the tunnel mouths, and where streets are raised to meet a bridge. `sharp` gives the detailed height
+ * Adds sharp cells around the tunnel mouths, on roads next to retaining walls, and where streets are raised to meet a bridge. `sharp` gives the detailed height
  * for a corner of the fine grid (column and row, `SPLIT` per normal cell), or
  * null where the source has a hole. `decks` has measured heights of bridge ends by node.
+ * `settled` gives the graph on the ground so far, with kerbs that fit. First for making the lanes flat, then for the walls beside them.
  */
-export function sharpenMouths(g: Graph, grid: Int16Array, mouths: Mouth[], sharp: (gi: number, gj: number) => number | null, decks?: Map<number, number>): Terrain {
+export function sharpenMouths(g: Graph, grid: Int16Array, mouths: Mouth[], sharp: (gi: number, gj: number) => number | null, decks?: Map<number, number>, settled: (t: Terrain, flat: boolean) => Graph = () => g): Terrain {
   const { terrain: coarse } = g, meta = coarse.meta
   const cells = cellsAround(mouths, meta), columns = meta.w * SPLIT
+  const close = new Set(cells.map(([i, j]) => j * meta.w + i)), blurred = blurredCells(g, sharp)
+  for (const [k, c] of blurred) if (!close.has(k)) cells.push(c)
   const heights = new Map<number, number>()
   const place = (k: number) => {
     const gi = k % columns, gj = Math.floor(k / columns)
@@ -73,17 +169,19 @@ export function sharpenMouths(g: Graph, grid: Int16Array, mouths: Mouth[], sharp
     const { gi, gj, x, z } = place(k)
     const smooth = coarse.at(x, z), fine = sharp(gi, gj) ?? smooth
     const near = Math.min(...mouths.map((p) => Math.hypot(p.x - x, p.z - z)))
-    const t = Math.min(1, Math.max(0, (RADIUS - near) / FADE))
+    // The outer border of these cells stays on the normal grid, or there would be a step.
+    const inner = [-1, 0].every((b) => [-1, 0].every((a) => blurred.has(Math.floor((gj + b) / SPLIT) * meta.w + Math.floor((gi + a) / SPLIT))))
+    const t = inner ? 1 : Math.min(1, Math.max(0, (RADIUS - near) / FADE))
     heights.set(k, smooth + (fine - smooth) * t)
   }
   const pack = (banks: [number, number][] = [], old = heights) => {
     const data = new Int16Array(grid.length + (cells.length + banks.length) * SHARP_SIZE)
     data.set(grid)
     const put = (n: number, [i, j]: [number, number], from: Map<number, number>) =>
-      data.set([i, j, ...corners(i, j).map((k) => Math.round(from.get(k)! * 10))], grid.length + n * SHARP_SIZE)
+      data.set([i, j, ...corners(i, j).map((k) => Math.round(from.get(k)! * FINE))], grid.length + n * SHARP_SIZE)
     cells.forEach((c, n) => put(n, c, heights))
     banks.forEach((c, n) => put(cells.length + n, c, old))
-    return new Terrain({ ...meta, sharp: cells.length, ...(banks.length && { banks: banks.length }) }, data)
+    return new Terrain({ ...meta, sharp: cells.length, fine: FINE, ...(banks.length && { banks: banks.length }) }, data)
   }
 
   // Bridges first, so a tunnel next to one is cut into the raised ground.
@@ -120,14 +218,19 @@ export function sharpenMouths(g: Graph, grid: Int16Array, mouths: Mouth[], sharp
       if (into.every(([ox, oz]) => (x - m.x) * ox + (z - m.z) * oz < -INTO)) continue
       // The closest road decides, so a low one does not spill into its neighbour.
       let level = Infinity, closest = Infinity
+      const away = Math.hypot(x - m.x, z - m.z)
+      const margin = MARGIN + (NARROW - MARGIN) * Math.min(1, Math.max(0, (away - WIDE_TO) / (NARROW_FROM - WIDE_TO)))
       for (const [e, line] of levels) {
         const p = g.project(e, x, z)
         // A little wider than the car can get, so the slope starts behind the wall.
-        if (p.d >= closest || p.d > g.room(e, p.along, p.side) + CAR_HALF + MARGIN) continue
+        if (p.d >= closest || p.d > g.room(e, p.along, p.side) + CAR_HALF + margin) continue
         const l = line(p.along)
         if (l === Infinity) continue
         closest = p.d
         level = l
+        // Only beside the road. The road itself keeps its level up to the end.
+        const beside = Math.min(1, Math.max(0, p.d - g.room(e, p.along, p.side) - CAR_HALF)), late = Math.min(1, Math.max(0, (away - APPROACH + RUN_OUT) / RUN_OUT))
+        if (old > l) level += (old - l) * beside * late
       }
       if (level >= old) continue
       // Do not dig into another road that runs above. The middle of our own road
@@ -139,11 +242,85 @@ export function sharpenMouths(g: Graph, grid: Int16Array, mouths: Mouth[], sharp
       if (!above) heights.set(k, level)
     }
   }
+  const pits = fillPits(g, heights, uncut, place, pack(), columns)
+  if (pits.length) console.log(`filled pits above ${pits.length} underpasses: ${pits.map((e) => e.name ?? e.id).join(', ')}`)
   // Keep the old ground wherever a cut went deep, and a little around it.
   const deep = new Set<number>()
   for (const [i, j] of cells) if (corners(i, j).some((k) => uncut.get(k)! - heights.get(k)! > DEEP))
     for (let b = -2; b <= 2; b++) for (let a = -2; a <= 2; a++) deep.add((j + b) * meta.w + i + a)
-  return pack(cells.filter(([i, j]) => deep.has(j * meta.w + i)), uncut)
+  const kept = cells.filter(([i, j]) => deep.has(j * meta.w + i))
+
+  // At last the lanes, when the ground around them is known.
+  const soFar = pack(kept, uncut), moved = levelRoads(settled(soFar, false), soFar, meta), sharpNow = new Set(cells.map(([i, j]) => j * meta.w + i))
+  const change = cellsToLevel(moved, (x, z) => soFar.at(x, z), meta)
+  for (const [k, [i, j]] of change) {
+    if (sharpNow.has(k)) continue
+    sharpNow.add(k)
+    cells.push([i, j])
+    for (const c of corners(i, j)) if (!heights.has(c)) { const { x, z } = place(c); heights.set(c, coarse.at(x, z)) }
+  }
+  // A point next to a cell of the normal grid has to stay, or there would be a step.
+  const inside = (k: number) => [-1, 0].every((b) => [-1, 0].every((a) => sharpNow.has(Math.floor((Math.floor(k / columns) + b) / SPLIT) * meta.w + Math.floor(((k % columns) + a) / SPLIT))))
+  for (const [k, h] of moved) {
+    if (!inside(k)) continue
+    const before = heights.get(k)!, top = uncut.get(k)
+    heights.set(k, h)
+    if (top !== undefined) uncut.set(k, Math.abs(top - before) < 0.05 ? h : Math.max(top, h))
+  }
+  console.log(`${change.size} cells changed to make lanes flat`)
+
+  const flat = pack(kept, uncut), beside = settled(flat, true), free = steepPoints(flat).filter(inside)
+  const walls = smoothWalls(beside, meta, free, (x, z) => flat.at(x, z))
+  // The ground hanging over a road into a tunnel has the same teeth.
+  const hanging = free.filter((k) => Math.abs((uncut.get(k) ?? heights.get(k)!) - heights.get(k)!) > 0.05)
+  const over = smoothWalls(beside, meta, hanging, (x, z) => flat.bank(x, z) ?? flat.at(x, z), false)
+  const hangs = new Set(hanging)
+  for (const [k, h] of walls) { heights.set(k, h); if (uncut.has(k) && !hangs.has(k)) uncut.set(k, h) }
+  for (const k of hanging) uncut.set(k, Math.max(over.get(k) ?? uncut.get(k)!, heights.get(k)!))
+  console.log(`${walls.size} points on walls smoothed`)
+  return pack(kept, uncut)
+}
+
+/**
+ * The scan leaves out bridges. Where one crosses an underpass it shows the road
+ * below, as a pit in the middle of the square on top. Closes those with the
+ * ground around them. `heights` and `uncut` are changed.
+ */
+function fillPits(g: Graph, heights: Map<number, number>, uncut: Map<number, number>, place: (k: number) => { x: number; z: number }, ground: Terrain, columns: number): Edge[] {
+  const filled: Edge[] = []
+  const mouth = (n: number) => g.byNode[n]!.some((id) => !g.edges[id]!.tunnel && !g.edges[id]!.bridge)
+  for (const e of g.edges) {
+    if (!e.tunnel || e.len > UNDERPASS || !mouth(e.a) || !mouth(e.b)) continue
+    const a = ground.at(g.nodeX[e.a]!, g.nodeZ[e.a]!), b = ground.at(g.nodeX[e.b]!, g.nodeZ[e.b]!)
+    /** Metres above the road of the underpass, for every spot on its roof */
+    const level = new Map<number, number>(), pit = new Set<number>(), cut = new Set<number>()
+    // Above the cuts at both ends only the ground from before is roof.
+    const roof = (k: number) => (cut.has(k) ? uncut : heights).get(k)!
+    for (const k of heights.keys()) {
+      const { x, z } = place(k), p = g.project(e, x, z)
+      const into = Math.min(p.along, e.len - p.along)
+      if (into < ROOF_FROM || p.d > g.room(e, p.along, p.side) + CAR_HALF + PIT_SIDE) continue
+      const road = a + (b - a) * (p.along / e.len)
+      level.set(k, road)
+      if (into < INTO + 2) cut.add(k)
+      if (roof(k) < road + ROOF) pit.add(k)
+    }
+    if (!pit.size || pit.size > level.size * MISSING) continue
+    const beside = (k: number) => [k - 1, k + 1, k - columns, k + columns]
+    // Its sides belong to it too.
+    for (let i = 0; i < 3; i++) for (const k of [...pit]) for (const q of beside(k)) if (level.has(q) && roof(q) < level.get(q)! + RIM) pit.add(q)
+    // Like a cloth stretched over it. Low ground past the sides, like a river bank, does not pull it down.
+    const rim = new Set([...pit].flatMap((k) => beside(k).filter((q) => !pit.has(q) && heights.has(q) && roof(q) > (level.get(q) ?? level.get(k)!) + ROOF)))
+    if (!rim.size) continue
+    const mean = [...rim].reduce((sum, q) => sum + roof(q), 0) / rim.size, now = new Map([...pit].map((k) => [k, mean]))
+    for (let i = 0; i < 400; i++) for (const k of pit) {
+      const around = beside(k).flatMap((q) => now.get(q) ?? (rim.has(q) ? roof(q) : []))
+      if (around.length) now.set(k, around.reduce((sum, h) => sum + h, 0) / around.length)
+    }
+    for (const [k, h] of now) for (const list of cut.has(k) ? [uncut] : [heights, uncut]) list.set(k, Math.max(list.get(k)!, h))
+    filled.push(e)
+  }
+  return filled
 }
 
 /** Believable road level for every piece in front of a mouth, by distance along the piece. */

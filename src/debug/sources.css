@@ -1,0 +1,13 @@
+.debug-sources {
+  position: fixed; left: 24px; top: 50%; transform: translateY(-50%); width: 310px; max-width: calc(100vw - 32px); max-height: calc(100vh - 380px); overflow: auto;
+  display: grid; gap: 12px; background: #000; color: #fff; border-radius: 8px; padding: 10px 12px; font-size: 15px; line-height: 1.15;
+}
+.debug-sources div { display: grid; gap: 6px; }
+.debug-sources label { display: flex; align-items: center; gap: 8px; cursor: pointer; padding-left: 24px; }
+.debug-sources .all { padding-left: 0; font-weight: 700; }
+.debug-sources .every { border-bottom: 1px solid #55595d; padding-bottom: 8px; }
+.debug-sources input { flex: none; width: 16px; height: 16px; margin: 0; }
+.debug-sources i { flex: none; width: 14px; height: 14px; border-radius: 3px; }
+.debug-sources span { flex: 1; }
+.debug-sources small { font-size: 13px; font-weight: 400; color: #b9bdc1; }
+.debug-sources p:empty { display: none; }

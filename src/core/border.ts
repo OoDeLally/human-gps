@@ -14,6 +14,9 @@ const CORNER = 9
 const HOLD = 300
 /** Measured kerbs count this much more than guessed ones, so only bends below 8 m go */
 const MEASURED = 250
+/** Bumps in the ground below the edge shorter than about this go, in metres. A bigger step than `STEP` is another level, and stays. */
+const BUMP = 5
+const STEP = 1.5
 /** Loops around less than this are islands, and stay as they are */
 const ISLAND = 30
 
@@ -132,10 +135,11 @@ export function smoothOutline(g: Graph, roads: Edge[], x: number, z: number, rad
       const k = d > 1e-6 ? (most * Math.tanh(d / most)) / d : 0
       return { x: px! + dx * k, z: pz! + dz * k, moved: past(px! + dx * k, pz! + dz * k) }
     })
+    const height = level(even.map((p) => p[1]!), closed)
     const next = (i: number, by: number) => place[closed ? (i + by + n) % n : Math.min(n - 1, Math.max(0, i + by))]!
     const line = {
       closed,
-      points: place.map((p, i): [number, number, number] => [p.x, even[i]![1]!, p.z]),
+      points: place.map((p, i): [number, number, number] => [p.x, height[i]!, p.z]),
       outward: place.map((_, i): [number, number] => {
         const a = next(i, -1), b = next(i, 1), l = Math.hypot(b.x - a.x, b.z - a.z) || 1
         const nx = (b.z - a.z) / l, nz = -(b.x - a.x) / l
@@ -145,6 +149,26 @@ export function smoothOutline(g: Graph, roads: Edge[], x: number, z: number, rad
       moved: place.map((p) => p.moved),
     }
     return { ...line, thin: isThin(g, line) }
+  })
+}
+
+/** Heights along a line without the bumps. It runs along the top of them, or they would hide it. */
+function level(heights: number[], closed: boolean): number[] {
+  const n = heights.length
+  /** Goes through the points around one, up to the next step to another level */
+  const around = (from: number[], i: number, use: (v: number, far: number) => void) => {
+    for (const way of [-1, 1]) for (let k = 1, last = heights[i]!; k <= BUMP && k < n; k++) {
+      const j = closed ? (i + way * k + n) % n : i + way * k, v = heights[j]
+      if (v === undefined || Math.abs(v - last) > STEP) break
+      use(from[j]!, k)
+      last = v
+    }
+  }
+  const top = heights.map((h, i) => { around(heights, i, (v) => { h = Math.max(h, v) }); return h })
+  return top.map((h, i) => {
+    let sum = h, weight = 1
+    around(top, i, (v, far) => { const w = 1 - (far / (BUMP + 1)) ** 2; sum += v * w; weight += w })
+    return sum / weight
   })
 }
 

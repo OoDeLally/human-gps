@@ -1,4 +1,4 @@
-import { CAR_HALF, type Edge, type Graph } from './graph.ts'
+import { CAR_HALF, type Edge, type Graph, type Projected } from './graph.ts'
 
 export { CAR_HALF }
 const CELL = 1.25
@@ -10,6 +10,8 @@ const CAP = KERB
 const LEVEL = 3.5
 /** Ground past the end of a street that is this far off its level belongs to something else */
 const OFF = 1
+/** Heights are taken this far inside of the kerb at most, in metres. Right behind it there can be a wall. */
+const WITHIN = 0.2
 
 export interface Outline {
   /** x, y, z, x, y, z per piece. Neighbouring pieces share their end points exactly. */
@@ -33,9 +35,19 @@ export function roadOutline(g: Graph, roads: Edge[], cx: number, cz: number, rad
   const i0 = Math.floor((cx - radius) / CELL), j0 = Math.floor((cz - radius) / CELL)
   const n = Math.ceil((2 * radius) / CELL) + 1
   const dist = new Float32Array(n * n).fill(CAP)
-  const height = new Float32Array(n * n).fill(NaN)
+  // `height` tells the levels apart, `foot` is where the line is drawn.
+  const height = new Float32Array(n * n).fill(NaN), foot = new Float32Array(n * n).fill(NaN)
   const plain = new Float32Array(n * n).fill(CAP), toX = new Float32Array(n * n), toZ = new Float32Array(n * n)
+  /** Spots that belong to a tunnel or bridge, and spots right next to streets on two levels */
+  const built = new Uint8Array(n * n), between = new Uint8Array(n * n)
   const hard = new Uint8Array(n * n), exact = new Uint8Array(n * n)
+
+  /** Height of the ground at the kerb for a spot outside of it, `f` metres away */
+  const atKerb = (e: Edge, p: Projected, f: number, x: number, z: number, y: number) => {
+    if (e.bridge || e.tunnel || f + WITHIN <= 0 || p.d < 0.01 || p.along < 0.01 || p.along > e.len - 0.01) return y
+    const pull = Math.max(0, p.d - f - WITHIN) / p.d
+    return g.heightOn(e, p.along, p.x + (x - p.x) * pull, p.z + (z - p.z) * pull)
+  }
 
   for (const e of roads) {
     const pad = g.widest(e) + CAR_HALF + CAP
@@ -55,14 +67,25 @@ export function roadOutline(g: Graph, roads: Edge[], cx: number, cz: number, rad
       // The round end of a street reaches past it, for example onto a bridge far above the ground there.
       const own = g.heightOn(e, p.along, p.x, p.z), past = p.along < 0.01 || p.along > e.len - 0.01
       const here = e.bridge || e.tunnel ? own : g.heightOn(e, p.along, x, z), y = past && Math.abs(here - own) > OFF ? own : here
-      if (!Number.isNaN(height[k]!) && Math.abs(height[k]! - y) > LEVEL) continue
+      if (!Number.isNaN(height[k]!) && Math.abs(height[k]! - y) > LEVEL) {
+        // Beside a street on another level, a spot belongs to the closer kerb. But right
+        // next to the other street it stays outside, or there would be no edge between them.
+        // Tunnels and bridges can lie right below or above another road. There the closer one by connection wins.
+        const other = plain[k]!
+        if (other <= 0 || f >= other || built[k] || e.tunnel || e.bridge || (f <= 0 && other < CELL * 1.5)) continue
+        between[k] = other < CELL * 1.5 ? 1 : 0
+        dist[k] = plain[k] = CAP
+        hard[k] = 0
+      }
+      // Nor can another piece of that street take it over.
+      if (between[k] && f <= 0) continue
       const ox = (x - p.x) / (p.d || 1), oz = (z - p.z) / (p.d || 1), real = g.measured(e, p.along) ? 1 : 0, wall = e.bridge || e.tunnel || real ? 1 : 0
       const before = plain[k]!
       // Round kerbs between streets that cross, where nobody measured them. Pieces of the same street face the same way and get none.
       const r = wall || hard[k] || before >= CAP ? 0 : KERB * (1 - Math.abs(ox * toX[k]! + oz * toZ[k]!))
       const round = r > 0.01 ? Math.max(r, Math.min(before, f)) - Math.hypot(Math.max(0, r - before), Math.max(0, r - f)) : CAP
       dist[k] = Math.min(dist[k]!, f, round)
-      if (f < before) { plain[k] = f; height[k] = y; toX[k] = ox; toZ[k] = oz; hard[k] = wall; exact[k] = real }
+      if (f < before) { plain[k] = f; height[k] = y; foot[k] = atKerb(e, p, f, x, z, y); toX[k] = ox; toZ[k] = oz; hard[k] = wall; exact[k] = real; built[k] = e.tunnel || e.bridge ? 1 : 0 }
     }
   }
 
@@ -71,8 +94,8 @@ export function roadOutline(g: Graph, roads: Edge[], cx: number, cz: number, rad
   const cross = (i: number, j: number, ii: number, jj: number) => {
     const a = j * n + i, b = jj * n + ii
     const t = dist[a]! / (dist[a]! - dist[b]!)
-    const ya = height[a]!, yb = height[b]!
-    const y = Number.isNaN(ya) ? yb : Number.isNaN(yb) ? ya : ya + (yb - ya) * t
+    const ya = foot[a]!, yb = foot[b]!
+    const y = Number.isNaN(ya) ? yb : Number.isNaN(yb) ? ya : Math.abs(yb - ya) > LEVEL ? (dist[a]! < 0 ? ya : yb) : ya + (yb - ya) * t
     segments.push((i + (ii - i) * t + i0) * CELL, y, (j + (jj - j) * t + j0) * CELL)
     const slope = (di: number, dj: number) =>
       (at(i + di, j + dj) - at(i - di, j - dj)) * (1 - t) + (at(ii + di, jj + dj) - at(ii - di, jj - dj)) * t

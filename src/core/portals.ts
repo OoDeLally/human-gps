@@ -14,14 +14,48 @@ export interface Mouth extends Portal {
   /** Metres from the middle to the walls, seen when driving out */
   left: number
   right: number
+  /** The same this far outside, `HALFWAY` and `OUTSIDE` metres in front of the mouth. The road can curve away there. */
+  halfway: [left: number, right: number]
+  outside: [left: number, right: number]
   /** Height of the road */
   y: number
 }
+
+export const HALFWAY = 6
+export const OUTSIDE = 12
 
 export interface Tunnel {
   portals: Mouth[]
   /** Every connected tunnel piece */
   edges: Edge[]
+}
+
+/**
+ * Where the kerbs of the roads in front of a mouth are, `far` metres out. Seen
+ * when driving out, from the line straight ahead. `e` is the tunnel, `n` its end.
+ */
+export function reachOutside(g: Graph, e: Edge, n: number, far: number): [left: number, right: number] {
+  const at = n === e.a ? 0 : e.len, s = n === e.a ? -1 : 1, m = g.pointAt(e, at), nx = m.tx * s, nz = m.tz * s
+  let left = -Infinity, right = -Infinity
+  const walk = (from: number, seen: Edge[]) => {
+    for (const id of g.byNode[from]!) {
+      const o = g.edges[id]!, way = o.a === from ? 1 : -1
+      if (o.tunnel || seen.includes(o)) continue
+      let d = 0, out = -Infinity
+      for (; d <= o.len; d += 0.5) {
+        const p = g.pointAt(o, way > 0 ? d : o.len - d)
+        out = (p.x - m.x) * nx + (p.z - m.z) * nz
+        if (out < far) continue
+        const side = (p.z - m.z) * nx - (p.x - m.x) * nz, along = way > 0 ? d : o.len - d
+        left = Math.max(left, g.room(o, along, -way) + CAR_HALF - side)
+        right = Math.max(right, g.room(o, along, way) + CAR_HALF + side)
+        break
+      }
+      if (d > o.len && seen.length < 4) walk(way > 0 ? o.b : o.a, [...seen, o])
+    }
+  }
+  walk(n, [e])
+  return left + right > 0 ? [left, right] : [g.room(e, at, -s) + CAR_HALF, g.room(e, at, s) + CAR_HALF]
 }
 
 /** The whole tunnel this piece belongs to, with all its mouths. Tubes for both directions count as one, because the car can change between them. */
@@ -33,7 +67,7 @@ export function tunnelOf(g: Graph, from: Edge): Tunnel {
       const others = g.byNode[n]!.filter((id) => id !== e.id).map((id) => g.edges[id]!)
       if (others.some((o) => !o.tunnel)) {
         const at = n === e.a ? 0 : e.len, p = g.pointAt(e, at), s = n === e.a ? -1 : 1
-        out.push({ x: p.x, z: p.z, nx: p.tx * s, nz: p.tz * s, left: g.room(e, at, -s) + CAR_HALF, right: g.room(e, at, s) + CAR_HALF, y: g.heightOn(e, at, p.x, p.z) })
+        out.push({ x: p.x, z: p.z, nx: p.tx * s, nz: p.tz * s, left: g.room(e, at, -s) + CAR_HALF, right: g.room(e, at, s) + CAR_HALF, halfway: reachOutside(g, e, n, HALFWAY), outside: reachOutside(g, e, n, OUTSIDE), y: g.heightOn(e, at, p.x, p.z) })
       }
       for (const o of others) if (o.tunnel && !seen.has(o.id)) { seen.add(o.id); queue.push(o) }
     }

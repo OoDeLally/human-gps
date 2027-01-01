@@ -2,7 +2,7 @@
  * Turns public data into the static files one city needs:
  *   public/cities/<id>/city.json    road graph and places (OpenStreetMap, ODbL)
  *   public/cities/<id>/kerbs.bin    distance to the kerbs along every road (Uint8, decimetres)
- *   public/cities/<id>/heights.bin  terrain grid, sharper around tunnel mouths (Int16, decimetres)
+ *   public/cities/<id>/heights.bin  terrain grid, sharper on roads and around tunnel mouths (see src/core/packed-heights.ts)
  *
  * Usage: npm run city -- prague [--refresh]
  */
@@ -14,13 +14,14 @@ import { cityProjection, mercX, mercY } from '../src/core/geo.ts'
 import { FLAG, type CityData, type Footbridge, type PackedEdge, type Place, type RoadClass } from '../src/core/format.ts'
 import { beside, curveThrough, FOOT_HALF } from '../src/core/footbridges.ts'
 import { Graph, halfWidth } from '../src/core/graph.ts'
-import { measureKerbs, stopAtCliffs, type Shape } from './measure-kerbs.ts'
+import { packHeights } from '../src/core/packed-heights.ts'
+import { measureKerbs, stopAtCliffs, stopAtWalls, type Shape } from './measure-kerbs.ts'
 import { districtOf, parseBarriers, parseSurfaces, parseTrams, surveyFiles, type Surface } from './survey.ts'
 import { dropCliffs, hasStep, heightAt, isSmooth, raisedParts, raisedRoads, type Raised } from './raised-roads.ts'
 import { openTracks, type Track } from './tram-tracks.ts'
 import { parkingOf, roadSides, type Parking } from './road-sides.ts'
 import { SPLIT, Terrain, type HeightMeta } from '../src/core/terrain.ts'
-import { cellsAround, sharpenMouths, tunnelMouths } from './tunnel-mouths.ts'
+import { cellsAround, cellsOnRoads, sharpenMouths, tunnelMouths } from './tunnel-mouths.ts'
 
 const args = process.argv.slice(2)
 const refresh = args.includes('--refresh')
@@ -383,7 +384,7 @@ const BLOCK = 32
 const BLOCK_PX = BLOCK * SPLIT
 const blocks = new Map<string, Float32Array>()
 {
-  const keys = [...new Set(cellsAround(mouths, heights).flatMap(([i, j]) =>
+  const keys = [...new Set([...cellsAround(mouths, heights), ...cellsOnRoads(flat, mouths)].flatMap(([i, j]) =>
     // The far corners of a cell can belong to the next block.
     [[i, j], [i + 1, j], [i, j + 1], [i + 1, j + 1]].map(([a, b]) => `${Math.floor(a! / BLOCK)}-${Math.floor(b! / BLOCK)}`)))]
   const load = async (key: string) => {
@@ -416,7 +417,13 @@ const terrain = sharpenMouths(flat, grid, mouths, (gi, gj) => {
   const block = blocks.get(`${Math.floor(gi / BLOCK_PX)}-${Math.floor(gj / BLOCK_PX)}`)
   const v = block?.[(gj % BLOCK_PX) * BLOCK_PX + (gi % BLOCK_PX)]
   return valid(v) ? v : null
-}, deckEnds)
+}, deckEnds, (ground, flat) => {
+  // Before the lanes are made flat, or the ground would be filled up to a kerb that is past a drop.
+  const at = Array.from({ length: nodes.length / 2 }, (_, i) => dm(ground.at(nodes[i * 2]! / 10, nodes[i * 2 + 1]! / 10)))
+  const g = new Graph({ names, nodes, nodeHeights: at, edges, sides }, ground, kerbLines.data)
+  console.log(flat ? `${stopAtWalls(g, kerbLines)} kerbs moved back from a wall` : `${stopAtCliffs(g, kerbLines)} kerbs moved back from a drop`)
+  return g
+})
 
 // ---------- road heights ----------
 // Nodes on the ground take the terrain height. Nodes in the middle of a bridge
@@ -459,7 +466,8 @@ for (let pass = 0; pass < 3000; pass++) {
   if (moved < 0.01) break
 }
 
-console.log(`${stopAtCliffs(new Graph({ names, nodes, nodeHeights: nodeHeights.map(dm), edges, sides }, terrain, kerbLines.data), kerbLines)} kerbs moved back from a drop`)
+// Smooth walls take a bit of the ground next to wide streets.
+console.log(`${stopAtWalls(new Graph({ names, nodes, nodeHeights: nodeHeights.map(dm), edges, sides }, terrain, kerbLines.data), kerbLines)} more after smoothing the walls`)
 
 // ---------- places ----------
 const graph = new Graph({ names, nodes, nodeHeights: nodeHeights.map(dm), edges, sides, decks }, terrain, kerbLines.data)
@@ -526,7 +534,7 @@ const data: CityData = {
   builtFrom: roads.osm3s.timestamp_osm_base, heights: terrain.meta, names, nodes, nodeHeights: nodeHeights.map(dm), edges, sides, decks, places: [...places.values()], footbridges,
 }
 await writeFile(`${out}/city.json`, JSON.stringify(data))
-await writeFile(`${out}/heights.bin`, terrain.bytes())
+await writeFile(`${out}/heights.bin`, await packHeights(terrain.data, terrain.meta))
 await writeFile(`${out}/kerbs.bin`, kerbLines.data)
 
 const km = graph.edges.reduce((s, e) => s + e.len, 0) / 1000

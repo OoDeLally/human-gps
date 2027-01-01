@@ -12,11 +12,15 @@ import { smoothOutline } from '../src/core/border.ts'
 import { CAR_HALF, roadOutline } from '../src/core/outline.ts'
 import { fadeEnds, insideness, openness, tunnelOf } from '../src/core/portals.ts'
 import { shortestRoute } from '../src/core/routing.ts'
+import { packHeights, unpackHeights } from '../src/core/packed-heights.ts'
 import { Terrain } from '../src/core/terrain.ts'
 import { bankAt, Banks, HANGS_AT } from '../src/core/banks.ts'
 import { beside, curveThrough, ribs } from '../src/core/footbridges.ts'
 import { lineAngle } from '../src/render/footbridges.ts'
 import { smoothCurve } from '../src/core/smooth.ts'
+import { Euler, PerspectiveCamera, Vector3 } from 'three'
+import { leanTo, upright } from '../src/render/signs.ts'
+import { Look } from '../src/render/look.ts'
 import { isWater } from '../src/render/below.ts'
 import { medianColor, RoadColors } from '../src/render/road-colors.ts'
 import type { Rgb } from '../src/render/structures.ts'
@@ -109,6 +113,16 @@ describe('car control', () => {
     run(d, 3, { ...gas, gas: false, handbrake: true })
     expect(d.speed).toBe(0)
     expect(d.skidding).toBe(false)
+  })
+  it('reverses slowly, and at full speed without police', () => {
+    const back = (policed: boolean) => {
+      const d = new Drive(square(0, 400), { x: 300, z: 0, heading: Math.PI / 2, edge: 0 })
+      d.policed = policed
+      run(d, 2.5, { ...gas, gas: false, brake: true })
+      return d.speed
+    }
+    expect(back(true)).toBeCloseTo(-7, 5)
+    expect(back(false)).toBeCloseTo(-50 / 3.6, 1)
   })
   it('hand brake makes the car slide wide', () => {
     const turn = (handbrake: boolean) => {
@@ -592,13 +606,111 @@ describe('smooth bank edges', () => {
 
 it('describes the spot and the view for a screenshot', () => {
   const d = new Drive(square(), { x: 50, z: 1, heading: Math.PI / 2, edge: 0 })
-  const text = debugInfo({ lat: 50.1, lon: 14.4, alt: 500, heading: 90 }, d, { yaw: -Math.PI / 2, inside: 0.256 }, -0.5, '800x600 @2', 'v1')
+  const text = debugInfo({ lat: 50.1, lon: 14.4, alt: 500, heading: 90 }, d, { yaw: -Math.PI / 2, tilt: Math.PI / 4, zoom: 1.5, inside: 0.256 }, -0.5, '800x600 @2', 'v1')
   expect(text.split('\n')).toEqual([
     'gps 50.100000, 14.400000  alt 500.0  heading 90',
     'edge 0 at 50.0 of 200.0 m  Bottom',
-    'x 50.0  z 1.0  speed 0  steer -0.5  camera 270  inside 0.26',
+    'x 50.0  z 1.0  speed 0  steer -0.5  camera 270/45  zoom 1.50  inside 0.26',
     'screen 800x600 @2  map v1',
   ])
+})
+
+describe('street plates', () => {
+  const axis = (v: Vector3, lean: number, yaw: number) => v.applyEuler(new Euler(lean, yaw, 0, 'YXZ'))
+  it('tilt to the best angle', () => {
+    for (const yaw of [0.7, 0.7 + Math.PI]) for (const [x, y, z] of [[0, 47, 37], [-60, 30, 5], [20, 59, -3], [0, 12, -40]] as const) {
+      const to = new Vector3(x, y, z).normalize(), lean = leanTo(yaw, x, y, z)
+      const facing = (l: number) => axis(new Vector3(0, 0, 1), l, yaw).dot(to)
+      for (let l = -Math.PI; l < Math.PI; l += 0.01) expect(facing(l)).toBeLessThanOrEqual(facing(lean) + 1e-9)
+    }
+  })
+  // The normal view, with the car at 0, 0 going north
+  const camera = new PerspectiveCamera(46, 1.6, 1, 1400)
+  camera.position.set(0, 47, 37)
+  camera.lookAt(0, 0, -13)
+  camera.updateMatrixWorld()
+  const toTheRight = (yaw: number, at: Vector3) => {
+    const [a, b] = [-1, 1].map((s) => new Vector3(at.x + Math.cos(yaw) * s, at.y + 2.6, at.z - Math.sin(yaw) * s).project(camera)) as [Vector3, Vector3]
+    return b.x - a.x
+  }
+  it('are never upside down on screen, wherever they stand', () => {
+    for (let x = -60; x <= 60; x += 15) for (let z = -90; z <= 15; z += 15) for (let yaw = 0; yaw < 6.3; yaw += 0.1) {
+      const at = new Vector3(x, 0, z), now = upright(yaw, at, camera, true)
+      expect(Math.abs(Math.sin(now - yaw))).toBeLessThan(1e-9)
+      expect(toTheRight(now, at), `${x}, ${z} at ${yaw}`).toBeGreaterThan(-1e-6)
+    }
+  })
+  it('only turn around once they are clearly upside down', () => {
+    // Right in the middle, where perspective does not lean them
+    const at = new Vector3(0, 0, -40), up = Math.PI / 2
+    expect(upright(up + 0.03, at, camera, false)).toBe(up + 0.03)
+    expect(upright(up + 0.03, at, camera, true)).toBe(up + 0.03 + Math.PI)
+    expect(upright(up + 0.3, at, camera, false)).toBe(up + 0.3 + Math.PI)
+  })
+})
+
+describe('dragging the view', () => {
+  it('stays while held, then comes back softly and without swinging past', () => {
+    const look = new Look(-0.5, 0.6)
+    look.grab()
+    look.drag(200, 1000)
+    for (let i = 0; i < 300; i++) look.update(1 / 60)
+    expect([look.yaw, look.tilt]).toEqual([1, 0.6])
+    look.release()
+    let last = look.yaw
+    for (let i = 0; i < 60 * 8; i++) {
+      look.update(1 / 60)
+      expect(look.yaw).toBeLessThanOrEqual(last)
+      expect(look.yaw).toBeGreaterThanOrEqual(0)
+      if (i === 5) expect(look.yaw).toBeGreaterThan(0.97)
+      if (i === 60) expect(look.yaw).toBeGreaterThan(0.3)
+      if (i === 180) expect(look.yaw).toBeLessThan(0.03)
+      last = look.yaw
+    }
+    expect([look.yaw, look.tilt]).toEqual([0, 0])
+  })
+  it('takes the short way back after a full turn', () => {
+    const look = new Look(-0.5, 0.6)
+    look.grab()
+    look.drag(1300, 0)
+    look.release()
+    expect(look.yaw).toBeCloseTo(6.5 - 2 * Math.PI, 9)
+  })
+})
+
+describe('zooming the view', () => {
+  const run = (look: Look, seconds: number) => { for (let i = 0; i < seconds * 60; i++) look.update(1 / 60) }
+  it('follows the wheel, waits, then comes back softly and without swinging past', () => {
+    const look = new Look(-0.5, 0.6)
+    look.scroll(200)
+    expect(look.zoom).toBe(1)
+    run(look, 2)
+    expect(look.zoom).toBeCloseTo(Math.exp(0.3), 3)
+    run(look, 0.9)
+    expect(look.zoom).toBeCloseTo(Math.exp(0.3), 3)
+    let last = look.zoom
+    for (let i = 0; i < 60 * 9; i++) {
+      look.update(1 / 60)
+      expect(look.zoom).toBeLessThanOrEqual(last + 1e-9)
+      expect(look.zoom).toBeGreaterThanOrEqual(1)
+      expect(last - look.zoom).toBeLessThan(0.01)
+      last = look.zoom
+    }
+    expect(look.zoom).toBe(1)
+  })
+  it('has limits, and stays while the view is held', () => {
+    const look = new Look(-0.5, 0.6)
+    look.scroll(1e5)
+    look.grab()
+    run(look, 10)
+    expect(look.zoom).toBeCloseTo(1.8, 3)
+    look.scroll(-1e5)
+    run(look, 10)
+    expect(look.zoom).toBeCloseTo(0.4, 3)
+    look.release()
+    look.reset()
+    expect(look.zoom).toBe(1)
+  })
 })
 
 describe('footbridges', () => {
@@ -819,4 +931,12 @@ it('opens tram tracks to cars only with rails in the lanes, and at crossings', (
     expect(crossing).toBeGreaterThan(10)
   }
   expect(room(true, false)[0]).toBeGreaterThan(10)
+})
+
+it('gets the same heights back from the packed file', async () => {
+  const w = 5, h = 4, cells = [[1, 2], [3, 0]], size = w * h + cells.length * 27
+  const data = Int16Array.from({ length: size }, (_, i) => Math.round(Math.sin(i * 7.3) * 32767))
+  cells.forEach((c, n) => data.set(c, w * h + n * 27))
+  const meta = { x0: 0, z0: 0, dx: 8, dz: 8, w, h, sharp: 1, banks: 1, fine: 50 }
+  expect(await unpackHeights(new Uint8Array(await packHeights(data, meta)), meta)).toEqual(data)
 })

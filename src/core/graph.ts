@@ -77,6 +77,10 @@ const LANE_TAPER = 15
 const FORK_TAPER = 25
 /** Measured widths change to those of a bridge or tunnel over this distance */
 const KERB_TAPER = 20
+/** A tunnel is as wide as the road in front of it, and gets to its own width over this distance, in metres */
+const MOUTH_TAPER = 30
+/** Wall between two tubes, in metres */
+const TUBE_WALL = 0.4
 /** Behind a fork, the two decks stop leaning towards each other once this much space is between them */
 const APART = 4
 /** Only a deck beside this one counts, not one ahead of it. The sine of the smallest angle to it. */
@@ -91,6 +95,8 @@ export const laneLines = (lanes: number) => Array.from({ length: lanes - 1 }, (_
 const CELL = 100
 /** Widest strip between two directions that still counts as one street, in metres */
 const TWIN_GAP = 12
+/** Their heights are compared this often, in metres */
+const TWIN_STEP = 5
 /** Road ends are round and up to about this big, in metres */
 const MOUTH_REACH = 18
 /** From 0 to 1 without a kink at either end */
@@ -113,6 +119,8 @@ export class Graph {
   private readonly forks = new Map<Edge, Edge[]>()
   /** Nodes at the end of a tunnel or a bridge that is not measured, or right in front of a tunnel */
   private readonly fixed: Uint8Array
+  /** See `flare`. Four per tunnel: both ends, both sides. */
+  private readonly flares: number[] = []
   /** Results of `joint`, four per edge */
   private readonly joints: { half: number; over: number }[] = []
   /** Tunnel mouths by node, with the direction into the tunnel */
@@ -421,9 +429,44 @@ export class Graph {
       const to = this.joint(e, n, side)
       half += (to.half - own) * ease(1 - end / Math.min(to.over, e.len / 2))
     }
+    if (e.tunnel) half += this.flare(e, n, side) * Math.max(0, 1 - end / Math.min(MOUTH_TAPER, e.len))
     if (this.byNode[n]!.length < 3) return half
     // Bridges and tunnels have hard walls right up to the corner, and so have the streets in front of a tunnel.
     return half + (hard || this.mouths.has(n) ? 2.5 : 0) * ease(1 - end / 18)
+  }
+
+  /**
+   * How much wider than its lanes a tunnel is at its mouth. Its width is only a
+   * guess, and its walls must not stand in the road that leads into it.
+   */
+  flare(e: Edge, n: number, side: number): number {
+    const slot = e.id * 4 + (n === e.a ? 0 : 2) + (side < 0 ? 0 : 1)
+    return this.flares[slot] ??= this.findFlare(e, n, side)
+  }
+
+  private findFlare(e: Edge, n: number, side: number): number {
+    const ids = this.byNode[n]!, own = e.sides[side < 0 ? 0 : 1] + (side === e.extra.side ? e.extra.by : 0)
+    if (ids.length !== 2) return 0
+    const o = this.edges[ids[0] === e.id ? ids[1]! : ids[0]!]!
+    if (o.tunnel || o.bridge) return 0
+    // Left stays left, unless the map draws the two pieces in opposite directions.
+    const turned = (e.a === n) === (o.a === n), more = this.room(o, o.a === n ? 0 : o.len, turned ? -side : side) - own
+    if (more <= 0) return 0
+    // Never into the tube next to it
+    let free = more
+    for (let d = 0; d <= Math.min(MOUTH_TAPER, e.len); d += 5) {
+      const p = this.pointAt(e, e.a === n ? d : e.len - d)
+      for (const t of this.near(p.x, p.z, 30)) {
+        if (t === e || !t.tunnel) continue
+        const q = this.project(t, p.x, p.z), right = (q.x - p.x) * -p.tz + (q.z - p.z) * p.tx
+        if (right * side <= 0 || q.along < 0.01 || q.along > t.len - 0.01) continue
+        if (Math.abs(this.heightOn(t, q.along, q.x, q.z) - this.heightOn(e, e.a === n ? d : e.len - d, p.x, p.z)) > SAME_LEVEL) continue
+        // The other one can get wider too, so each takes half of what is left.
+        const gap = q.d - own - t.sides[q.side < 0 ? 0 : 1] - CAR_HALF * 2 - TUBE_WALL
+        free = Math.min(free, Math.max(0, gap / 2))
+      }
+    }
+    return free
   }
 
   /**
@@ -443,7 +486,7 @@ export class Graph {
         const q = this.project(o, p.x, p.z)
         if (q.tx * p.tx + q.tz * p.tz > -0.9 || this.gap(e, o, q.d) > TWIN_GAP || q.d < 1) continue
         // It has to run alongside, not start somewhere further on.
-        if (Math.abs((q.x - p.x) * p.tx + (q.z - p.z) * p.tz) > q.d * 0.4) continue
+        if (Math.abs((q.x - p.x) * p.tx + (q.z - p.z) * p.tz) > q.d * 0.4 || this.walled(e, o)) continue
         // Two decks or tubes on top of each other are not one street.
         if ((e.bridge || e.tunnel || o.bridge)
           && Math.abs(this.heightOn(o, q.along, q.x, q.z) - this.heightOn(e, e.len * t, p.x, p.z))  > 1.5) {
@@ -460,6 +503,25 @@ export class Graph {
     e.twins = [...found]
     // Both halves stretch to just past the middle.
     e.extra = { side: gaps[0]!.side, by: Math.max(0, Math.max(...gaps.map((x) => x.d)) / 2 + 0.6 - e.sides[gaps[0]!.side < 0 ? 0 : 1]) }
+  }
+
+  /**
+   * Two directions can start side by side, and then one goes down into a tunnel
+   * behind a wall. Those are separate roads, with no way across.
+   */
+  private walled(e: Edge, o: Edge): boolean {
+    const plain = !e.bridge && !e.tunnel && !o.bridge && !o.tunnel
+    return plain && [e.a, e.b, o.a, o.b].some((n) => this.isMouth(n)) && (this.comesApart(e, o) || this.comesApart(o, e))
+  }
+
+  /** Whether the ground below two streets is at different levels anywhere along the first one. */
+  private comesApart(e: Edge, o: Edge): boolean {
+    for (let i = 0, n = Math.max(1, Math.ceil(e.len / TWIN_STEP)); i <= n; i++) {
+      const s = (i / n) * e.len, p = this.pointAt(e, s), q = this.project(o, p.x, p.z)
+      if (this.gap(e, o, q.d) > TWIN_GAP) continue
+      if (Math.abs(this.onTop(e, s, p.x, p.z) - this.onTop(o, q.along, q.x, q.z)) > SAME_LEVEL) return true
+    }
+    return false
   }
 
   /** Halfway to the opposite direction of the same street, as an offset to the right. Null where it runs alone. */
