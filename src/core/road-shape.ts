@@ -5,7 +5,7 @@ import type { Edge, Graph } from './graph.ts'
  * every few metres, a curve for every corner of a junction, and the islands.
  */
 export const SHAPE_STEP = 2
-const VERSION = 1
+export const SHAPE_VERSION = 1
 /** Points along the curve of a corner */
 const BITS = 16
 export const shapeSamples = (len: number) => Math.max(2, Math.ceil(len / SHAPE_STEP) + 1)
@@ -20,7 +20,7 @@ export interface RawShape {
 }
 
 export function packShape(s: RawShape): Uint8Array {
-  const head = Int32Array.of(VERSION, s.sides.length, s.corners.length, s.islands.length)
+  const head = Int32Array.of(SHAPE_VERSION, s.sides.length, s.corners.length, s.islands.length)
   return new Uint8Array(Buffer.concat([head, s.corners, s.islands, s.sides].map((a) => new Uint8Array(a.buffer, a.byteOffset, a.byteLength))))
 }
 
@@ -44,7 +44,7 @@ export class RoadShape {
     this.start = new Uint32Array(g.edges.length)
     let at = 0
     for (const e of g.edges) { this.start[e.id] = at; at += shapeSamples(e.len) * 4 }
-    if (version !== VERSION || sides !== at) throw new Error('The road shapes do not belong to this road map. Run "npm run city".')
+    if (version !== SHAPE_VERSION || sides !== at) throw new Error('The road shapes do not belong to this road map. Run "npm run city".')
     this.raw = { corners: new Int32Array(buf, 16, corners), islands: new Int32Array(buf, 16 + corners * 4, islands), sides: new Int16Array(buf, 16 + (corners + islands) * 4, sides) }
     const c = this.raw.corners
     for (let i = 0; i < c.length; i += 11 + (c[i + 1]! + c[i + 2]!) * 2) {

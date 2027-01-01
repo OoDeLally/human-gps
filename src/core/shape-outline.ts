@@ -5,6 +5,8 @@ import { inQuad, inRing, type RoadShape } from './road-shape.ts'
 const CELL = 1.25
 /** Distances are only needed close to the edge, in metres */
 const CAP = 3
+/** A corner follows the ground, but beside a bridge that can drop to the street below. Further than this from its junction it stays level with that, in metres. */
+const DROP = 2
 /** Heights are taken this far inside of the edge. Right behind it there can be a wall. */
 const WITHIN = 0.2
 
@@ -40,7 +42,7 @@ export function shapeOutline(g: Graph, shape: RoadShape, roads: Edge[], cx: numb
     })
   }
   /** Adds the piece that was just drawn to the grid. */
-  const merge = (e: Edge) => {
+  const merge = (e: Edge, level = NaN) => {
     const wall = e.tunnel || e.bridge
     for (const k of touched) {
       const d = own[k]!, f = inside[k] ? -d : d
@@ -48,7 +50,7 @@ export function shapeOutline(g: Graph, shape: RoadShape, roads: Edge[], cx: numb
       let x = ((k % n) + i0) * CELL, z = (Math.floor(k / n) + j0) * CELL
       // Outside, the height is the one just inside of the edge.
       if (!inside[k]) { const pull = (d + WITHIN) / (d || 1); x += (ownX[k]! - x) * pull; z += (ownZ[k]! - z) * pull }
-      const y = g.heightOn(e, along[k]!, x, z), other = dist[k]!
+      const ground = g.heightOn(e, along[k]!, x, z), y = Math.abs(ground - level) > DROP ? level : ground, other = dist[k]!
       if (!Number.isNaN(height[k]!) && Math.abs(height[k]! - y) > LEVEL) {
         // Beside a street on another level, a spot belongs to the closer edge. But right next to
         // the other street it stays outside, or there would be no edge between them.
@@ -85,6 +87,7 @@ export function shapeOutline(g: Graph, shape: RoadShape, roads: Edge[], cx: numb
     for (const node of [e.a, e.b]) {
       if (nodes.has(node)) continue
       nodes.add(node)
+      const hard = g.byNode[node]!.some((i) => g.edges[i]!.bridge)
       for (const { ring: f, from, to } of shape.fansAt(node)) {
         let ax = Infinity, az = Infinity, bx = -Infinity, bz = -Infinity
         for (let i = 0; i < f.length; i += 2) { ax = Math.min(ax, f[i]!); bx = Math.max(bx, f[i]!); az = Math.min(az, f[i + 1]!); bz = Math.max(bz, f[i + 1]!) }
@@ -93,7 +96,7 @@ export function shapeOutline(g: Graph, shape: RoadShape, roads: Edge[], cx: numb
         turn++
         box(ax, az, bx, bz, 0, (k, x, z) => { if (inRing(f, x, z)) { inside[k] = 1; along[k] = s } })
         for (let i = from; i < to; i += 2) line(f[i]!, f[i + 1]!, f[i + 2]!, f[i + 3]!, s, s)
-        merge(e)
+        merge(e, hard ? g.heightOn(e, s, g.nodeX[node]!, g.nodeZ[node]!) : NaN)
       }
     }
   }

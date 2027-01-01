@@ -2,23 +2,48 @@
  * Works out the shape of every road in the city, and writes it to
  *   public/cities/prague/roads.bin    (see src/core/road-shape.ts)
  * Needs the files of `build-city.ts`, which runs this at its end.
+ *
+ * While trying things out, only some places (x, z and radius in metres), which takes seconds:
+ *   node scripts/roads/build.ts -1932,4394,100 3810,4054,100
+ * That leaves the rest of the city as it was, so build all of it in the end.
  */
-import { writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads'
-import { packShape, shapeSamples } from '../../src/core/road-shape.ts'
+import { fileURLToPath } from 'node:url'
+import type { Edge } from '../../src/core/graph.ts'
+import { packShape, shapeSamples, SHAPE_VERSION } from '../../src/core/road-shape.ts'
 
-const PARTS = 12
+/** Each part needs 2 GB of memory */
+const PARTS = 8
 /** Islands this close to the line of a road are left out, or they would block it */
 const CLEAR = 1.3
 
-interface Result { sides: [number, number[]][]; corners: [number, number[]][]; want: number; got: number }
+interface Result { sides: [number, number[]][]; corners: [number, number[]][]; want: number; got: number; starts?: number[] }
+interface Job { part: number; parts: number; places: number[][] }
+const FILE = new URL('../../public/cities/prague/roads.bin', import.meta.url)
+const run = (job: Job) => new Promise<Result>((done, fail) => {
+  const w = new Worker(new URL(import.meta.url), { workerData: job })
+  w.on('message', done); w.on('error', fail)
+})
 
-if (isMainThread) {
+const places = isMainThread && process.argv[1] === fileURLToPath(import.meta.url) ? process.argv.slice(2).map((a) => a.split(',').map(Number)) : []
+if (places.some((p) => p.length !== 3 || !p.every(Number.isFinite))) throw new Error('Give every place as x,z,radius')
+
+if (isMainThread && places.length) {
+  const t0 = Date.now(), { sides, corners, starts } = await run({ part: 0, parts: 1, places })
+  const buf = readFileSync(FILE), bytes = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength), [version, ns, nc, ni] = new Int32Array(bytes, 0, 4) as unknown as [number, number, number, number]
+  const old = new Int32Array(bytes, 16, nc), row = new Int16Array(bytes, 16 + (nc + ni) * 4, ns)
+  if (version !== SHAPE_VERSION || ns !== starts!.at(-1)) throw new Error('The road map has changed. Build the whole city first.')
+  for (const [id, v] of sides) row.set(v, starts![id]!)
+  // Corners are sorted by their node
+  const all = new Map<number, number[]>()
+  for (let i = 0; i < nc;) { const size = 11 + (old[i + 1]! + old[i + 2]!) * 2, list = all.get(old[i]!) ?? []; list.push(...old.subarray(i, i + size)); all.set(old[i]!, list); i += size }
+  for (const [n, v] of corners) all.set(n, v)
+  writeFileSync(FILE, packShape({ sides: row, corners: Int32Array.from([...all].sort((a, b) => a[0] - b[0]).flatMap(([, v]) => v)), islands: new Int32Array(bytes, 16 + nc * 4, ni) }))
+  console.log(`road shapes: only ${sides.length} roads and ${corners.length} junctions, ${((Date.now() - t0) / 1000).toFixed(1)} s. Build the whole city before you commit.`)
+} else if (isMainThread) {
   const t0 = Date.now()
-  const parts = await Promise.all(Array.from({ length: PARTS }, (_, part) => new Promise<Result>((done, fail) => {
-    const w = new Worker(new URL(import.meta.url), { workerData: part })
-    w.on('message', done); w.on('error', fail)
-  })))
+  const parts = await Promise.all(Array.from({ length: PARTS }, (_, part) => run({ part, parts: PARTS, places: [] })))
   const { g, islands } = await import('./data.ts')
   const byId = (a: [number, unknown], b: [number, unknown]) => a[0] - b[0]
   const sides = parts.flatMap((p) => p.sides).sort(byId), corners = parts.flatMap((p) => p.corners).sort(byId)
@@ -38,19 +63,21 @@ if (isMainThread) {
     corners: Int32Array.from(corners.flatMap(([, v]) => v)),
     islands: Int32Array.from(keep.flatMap((r) => [r.length / 2, ...Array.from(r, (v) => Math.round(v * 100))])),
   })
-  writeFileSync(new URL('../../public/cities/prague/roads.bin', import.meta.url), bytes)
+  writeFileSync(FILE, bytes)
   const want = parts.reduce((s, p) => s + p.want, 0), got = parts.reduce((s, p) => s + p.got, 0)
   console.log(`road shapes: ${sides.length} roads, ${got} of ${want} corners with a curve, ${keep.length} of ${islands.length} islands, ${(bytes.length / 1e6).toFixed(1)} MB, ${((Date.now() - t0) / 1000).toFixed()} s`)
 } else {
   // Each part would say the same about the survey.
   console.log = () => {}
   const { g, streets } = await import('./data.ts'), { stripe } = await import('./stripe.ts'), { corners, indexOf } = await import('./corner.ts')
-  const part = workerData as number, S = streets(), street = new Map<number, number>(), made = new Map<number, ReturnType<typeof stripe>>()
+  const t0 = Date.now(), { part, parts, places } = workerData as Job, S = streets(), street = new Map<number, number>(), made = new Map<number, ReturnType<typeof stripe>>()
   S.forEach((s, i) => s.forEach((l) => street.set(l.e.id, i)))
   const get = (i: number) => { let t = made.get(i); if (!t) made.set(i, t = stripe(S[i]!)); return t }
   const out: Result = { sides: [], corners: [], want: 0, got: 0 }, cm = (v: number) => Math.round(v * 100)
+  const here = (x: number, z: number) => !places.length || places.some(([a, b, r]) => Math.hypot(x - a!, z - b!) < r!)
+  const wanted = (e: Edge) => !places.length || places.some(([a, b, r]) => g.project(e, a!, b!).d < r!)
   S.forEach((s, i) => {
-    if (i % PARTS !== part) return
+    if (i % parts !== part || !s.some((l) => wanted(l.e))) return
     const t = get(i), wideL = t.l.map((v, k) => Math.max(v, t.openL[k]!)), wideR = t.r.map((v, k) => Math.max(v, t.openR[k]!))
     let first = 0
     for (const { e, fwd } of s) {
@@ -61,18 +88,21 @@ if (isMainThread) {
         const L = side(wideL, -1), R = side(wideR, 1), [l, r] = fwd ? [L, R] : [R, L]
         row.push(...[l[0] - p.x, l[1] - p.z, r[0] - p.x, r[1] - p.z].map((v) => { if (Math.abs(v) > 320) throw new Error(`road ${e.id} is ${v} m wide`); return cm(v) }))
       }
-      out.sides.push([e.id, row])
+      if (wanted(e)) out.sides.push([e.id, row])
       first += m
     }
   })
   // Neighbours together, so most streets are only needed in one part
-  const nodes = [...g.byNode.keys()].filter((n) => g.byNode[n]!.length > 2).sort((a, b) => g.nodeX[a]! - g.nodeX[b]! || a - b)
-  const from = Math.floor((nodes.length * part) / PARTS), to = Math.floor((nodes.length * (part + 1)) / PARTS)
+  const nodes = [...g.byNode.keys()].filter((n) => g.byNode[n]!.length > 2 && here(g.nodeX[n]!, g.nodeZ[n]!)).sort((a, b) => g.nodeX[a]! - g.nodeX[b]! || a - b)
+  const from = Math.floor((nodes.length * part) / parts), to = Math.floor((nodes.length * (part + 1)) / parts)
+  const t1 = Date.now()
   for (const n of nodes.slice(from, to)) {
     const c = corners(indexOf([...new Set(g.byNode[n]!.map((id) => street.get(id)!))].map(get)), n)
     out.want += c.want; out.got += c.got
     out.corners.push([n, c.curves.flatMap((v) => [n, v.from.length, v.to.length, ...[...v.curve, ...v.from, ...v.to].flatMap(([x, z]) => [cm(x - g.nodeX[n]!), cm(z - g.nodeZ[n]!)])])])
   }
+  if (places.length) { out.starts = [0]; for (const e of g.edges) out.starts.push(out.starts.at(-1)! + shapeSamples(e.len) * 4) }
+  if (process.env.TIMES) console.error(part, 'roads', t1 - t0, 'corners', Date.now() - t1, 'ms,', made.size, 'streets')
   parentPort!.postMessage(out)
 }
 

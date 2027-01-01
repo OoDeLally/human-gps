@@ -65,16 +65,18 @@ export const radius = (l: P[]) => { let m = Infinity; for (let i = 1; i + 1 < l.
 const at3 = ([a, c, d, b]: Curve, t: number): P => { const w = 1 - t, k0 = w ** 3, k1 = 3 * w * w * t, k2 = 3 * w * t * t, k3 = t ** 3; return [a[0] * k0 + c[0] * k1 + d[0] * k2 + b[0] * k3, a[1] * k0 + c[1] * k1 + d[1] * k2 + b[1] * k3] }
 /** How strict the kerb is: nothing past it, only where the road side itself already is past it, or the usual slack all along */
 type Rule = 'inside' | 'sides' | 'loose'
+/** The middle first: that is where most curves leave the road */
+const ORDER = Array.from({ length: BITS + 1 }, (_, k) => k).sort((a, b) => Math.abs(a - BITS / 2) - Math.abs(b - BITS / 2))
 /** The points of a curve, or null where it leaves the free surface. `past` is how far its ends already lie outside, and that fades out towards the middle. */
 function fits(c: Curve, free: Has, turn: number, rule: Rule, past: [number, number]): P[] | null {
-  const [a, c1, c2, b] = c, l: P[] = []
-  for (let k = 0; k <= BITS; k++) {
+  const [a, c1, c2, b] = c, l = new Array<P>(BITS + 1)
+  for (const k of ORDER) {
     const t = k / BITS, w = 1 - t, p = at3(c, t)
     // Towards the road, at a right angle to the curve
     const tx = w * w * (c1[0] - a[0]) + 2 * w * t * (c2[0] - c1[0]) + t * t * (b[0] - c2[0]), tz = w * w * (c1[1] - a[1]) + 2 * w * t * (c2[1] - c1[1]) + t * t * (b[1] - c2[1])
     const h = (turn * (rule === 'loose' ? SLACK + Math.max(0, past[0] * (1 - 2 * t), past[1] * (2 * t - 1)) : slack(t) + Math.max(0, past[0] * (1 - 3 * t), past[1] * (3 * t - 2)))) / (Math.hypot(tx, tz) || 1)
     if (!free.has(p[0] - tz * h, p[1] + tx * h)) return null
-    l.push(p)
+    l[k] = p
   }
   return l
 }

@@ -177,7 +177,7 @@ const ways = roads.elements.filter((e) => {
 const uses = new Map<number, number>()
 for (const w of ways) w.nodes!.forEach((n, i, all) => uses.set(n, (uses.get(n) ?? 0) + (i === 0 || i === all.length - 1 ? 2 : 1)))
 
-interface RawEdge { a: number; b: number; inner: number[]; name: string | null; cls: RoadClass; flags: number; half: number; kmh: number; parking: Parking; parked: [Parked | null, Parked | null]; rails: boolean }
+interface RawEdge { a: number; b: number; inner: number[]; name: string | null; cls: RoadClass; flags: number; half: number; width: number; kmh: number; parking: Parking; parked: [Parked | null, Parked | null]; rails: boolean }
 // Limits missing on one piece of a street are taken from the rest of that street.
 const DEFAULT_KMH = 50
 const signed = (t: Record<string, string>) => {
@@ -206,6 +206,8 @@ for (const w of ways) {
   const cls = CLASS[kind] ?? 4
   const lanes = Number.parseInt(t.lanes ?? '', 10) || (oneway ? (cls <= 1 ? 2 : 1) : 2)
   const half = halfWidth(lanes)
+  // In metres. 0 if the map doesn't say, or says something that can't be a road.
+  const told = Number.parseFloat((t.width ?? '').replace(',', '.')), width = told >= 2 && told <= 30 && !/'|ft/.test(t.width!) ? told : 0
   const kmh = signed(t) ?? (kind === 'living_street' ? 20 : usual(t.name) ?? DEFAULT_KMH)
   const bridge = !!t.bridge && t.bridge !== 'no'
   const tunnel = !!t.tunnel && t.tunnel !== 'no' && t.tunnel !== 'building_passage'
@@ -216,7 +218,7 @@ for (const w of ways) {
   let from = 0
   for (let i = 1; i < nodes.length; i++) {
     if (uses.get(nodes[i]!)! < 2) continue
-    rawEdges.push({ a: nodes[from]!, b: nodes[i]!, inner: nodes.slice(from + 1, i), name: t.name?.replace(/\u00a0/g, ' ') ?? null, cls, flags, half, kmh, parking, parked, rails: hasRails(t) })
+    rawEdges.push({ a: nodes[from]!, b: nodes[i]!, inner: nodes.slice(from + 1, i), name: t.name?.replace(/\u00a0/g, ' ') ?? null, cls, flags, half, width, kmh, parking, parked, rails: hasRails(t) })
     from = i
   }
 }
@@ -553,7 +555,7 @@ await writeFile(`${out}/city.json`, JSON.stringify(data))
 await writeFile(`${out}/heights.bin`, await packHeights(terrain.data, terrain.meta))
 await writeFile(`${out}/kerbs.bin`, kerbLines.data)
 // The shapes of the roads are made from the finished city, see scripts/roads.
-await writeFile(`${raw}/for-roads.json`, JSON.stringify({ rails, tracks, parked: kept.map((e) => e.parked) }))
+await writeFile(`${raw}/for-roads.json`, JSON.stringify({ rails, tracks, parked: kept.map((e) => e.parked), widths: kept.map((e) => e.width) }))
 await import('./roads/build.ts')
 
 const km = graph.edges.reduce((s, e) => s + e.len, 0) / 1000

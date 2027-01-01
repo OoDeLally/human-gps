@@ -624,12 +624,13 @@ it('follows the real corners above the underpass at Cechuv most', () => {
 
 it('has no gap in the edge of a street above a tunnel mouth', () => {
   // The underpass at Cechuv most. Its own edge used to take over that of the street above, right over the portal.
+  // These are spots on the surveyed kerb.
   for (const id of [21443, 18877, 18876, 18868, 18862]) {
     const e = g.edges[id]!, border = new Border(g), p = g.pointAt(e, 3)
     border.update(e, p.x, p.z)
     expect(border.roads.some((r) => r.id === 8081)).toBe(true)
     const street = border.lines.flatMap((l) => l.points.filter((q) => q[1] > 195.5))
-    for (const [x, z] of [[-1337, -2088.9], [-1338, -2088.7], [-1339, -2088.5]] as const)
+    for (const [x, z] of [[-1337.7, -2089.9], [-1338.6, -2089.5], [-1339.5, -2089.1]] as const)
       expect(Math.min(...street.map((q) => Math.hypot(q[0] - x, q[2] - z))), `${x}, ${z} from ${id}`).toBeLessThan(1)
   }
 })
