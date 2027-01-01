@@ -68,5 +68,12 @@
     "lon": 14.435968,
     "heading": 207,
     "alt": 209.9
+  },
+  {
+    "name": "completely fucked up",
+    "lat": 50.093751,
+    "lon": 14.416112,
+    "heading": 65,
+    "alt": 196.7
   }
 ]
