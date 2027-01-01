@@ -122,6 +122,8 @@ const [roadsBuf, placesBuf, demBuf, pavementsBuf, tramsBuf] = await Promise.all(
     `(way["footway"~"^(sidewalk|crossing)$"](${wide.join(',')});node["barrier"="kerb"](${wide.join(',')}););out tags geom qt;`,
   )),
   cached('trams.json', () => overpass(`way["railway"="tram"](${bbox});out geom;`)),
+  // Only for the debug view so far
+  cached('parking.json', () => overpass(`way["amenity"="parking"](${wide.join(',')});out tags geom qt;`)),
 ])
 
 // ---------- terrain ----------

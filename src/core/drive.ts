@@ -1,5 +1,5 @@
 import { Border, MOST_IN } from './border.ts'
-import type { Edge, Graph, Projected } from './graph.ts'
+import { CAR_HALF, type Edge, type Graph, type Projected } from './graph.ts'
 
 export interface Controls {
   /** -1 left to 1 right */
@@ -27,10 +27,14 @@ export type DriveEvent = 'none' | 'busted'
 export const WORLD_SPEED = 2
 
 const GRAVITY = 9.81
+/** Half the width of the car. Its side touches the edge of the road, not its centre. */
+export const CAR_SIDE = 0.85
+/** The widths of the roads are made for a wider car, so this one gets closer to the kerb. */
+const SLIM = CAR_HALF - CAR_SIDE
 /** Metres between the axles of the model in render/car.ts */
-const WHEELBASE = 3.55
+const WHEELBASE = 2.49
 /** Front wheels at full lock, in radians. Gives a turning circle of about 11 m. */
-const FULL_LOCK = 0.6
+const FULL_LOCK = 0.447
 /** Top speed backwards, in m/s */
 const REVERSE = 7
 const REACH = 55
@@ -133,7 +137,7 @@ export class Drive {
       // The same roads as the edge, or the car could cross an island to a road that is not in the list.
       hits = this.hits(this.border.roads)
     }
-    const slack = clear ? 0 : this.border.slack(this.x, this.z, this.past(hits, this.x, this.z))
+    const slack = clear ? 0 : this.border.slack(this.x, this.z, this.past(hits, this.x, this.z)) + SLIM
     const inside = hits.filter((h) => h.p.d <= this.g.reach(h.e, h.p, this.x, this.z) + slack)
     const hit = inside.length
       ? inside.reduce((a, b) => (this.cost(b) < this.cost(a) ? b : a))
@@ -244,7 +248,7 @@ export class Drive {
     const island = this.border.onIsland(this.x, this.z)
     const over = (x: number, z: number) => {
       const past = this.past(hits, x, z)
-      return past - (island ? this.border.slack(x, z, past) : slack)
+      return past - (island ? this.border.slack(x, z, past) + SLIM : slack)
     }
     // Back at a right angle to the kerb, which can run at any angle to the road. So the car slides along it.
     let nx = (this.x - p.x) / (p.d || 1), nz = (this.z - p.z) / (p.d || 1), x = this.x, z = this.z, out = over(x, z)

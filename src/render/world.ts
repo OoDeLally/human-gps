@@ -21,9 +21,9 @@ import { TileGround } from './tiles.ts'
 const SKY = new THREE.Color(0xb9c4c9)
 const DARK = new THREE.Color(0x14161a)
 /** The normal view. The player can only change it for a moment, or the game would turn into a map. */
-const CAM_UP = 47
-const CAM_BACK = 37
-const CAM_AHEAD = 13
+const CAM_UP = 33
+const CAM_BACK = 26
+const CAM_AHEAD = 9
 /** Distance from the car, and angle above the horizon */
 const CAM_FAR = Math.hypot(CAM_UP, CAM_BACK)
 const CAM_TILT = Math.atan2(CAM_UP, CAM_BACK)
@@ -31,7 +31,7 @@ const CAM_TILT = Math.atan2(CAM_UP, CAM_BACK)
 const TILT_LEAST = 0.44
 const TILT_MOST = 1.5
 /** A dragged camera stays this far above the ground, in metres on screen */
-const CAM_CLEAR = 8
+const CAM_CLEAR = 5.6
 /** Signs above a tunnel are gone this much sooner than the hill they stand on */
 const SIGNS_SOONER = 6
 
@@ -145,7 +145,7 @@ export class World {
     const c = this.police.root
     c.visible = !!d
     if (!d) return
-    const ahead = 9.5
+    const ahead = 6.7
     c.position.set(d.x + Math.sin(d.heading) * ahead, d.y * this.lift, d.z - Math.cos(d.heading) * ahead)
     // Parked across the road
     c.rotation.y = -d.heading + Math.PI / 2 + 0.25
@@ -166,7 +166,7 @@ export class World {
     const t = this.taxi
     t.root.position.set(d.x, this.y, d.z)
     t.root.rotation.set(this.pitch, -d.heading, this.roll)
-    this.spin -= (d.speed * WORLD_SPEED * dt) / 0.42
+    this.spin -= (d.speed * WORLD_SPEED * dt) / 0.3
     for (const w of t.wheels) w.rotation.x = this.spin
     for (const f of t.front) f.rotation.y = -d.wheelAngle
     t.brakes.color.setHex(braking ? 0xff2a1f : 0x7a1414)
@@ -230,7 +230,7 @@ export class World {
     const { terrain } = this.graph
     return [0, 0.15, 0.3, 0.45].every((t) => {
       const back = depth + CAM_BACK * (1 - t), x = m.x - m.nx * back, z = m.z - m.nz * back
-      return (terrain.bank(x, z) ?? terrain.at(x, z)) * this.lift < m.y * this.lift + CAM_UP * (1 - t) - 8
+      return (terrain.bank(x, z) ?? terrain.at(x, z)) * this.lift < m.y * this.lift + CAM_UP * (1 - t) - CAM_CLEAR
     })
   }
 

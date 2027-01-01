@@ -61,7 +61,7 @@ export function projectOn(pts: Float64Array, cum: Float64Array, x: number, z: nu
 }
 
 const LANE = 3.3
-/** Half the width of the car. Its side touches the edge of the road, not its centre. */
+/** All widths in the city data leave this much room to the kerb. The car is a bit narrower, see `CAR_SIDE` in drive.ts. */
 export const CAR_HALF = 1.2
 /** From the last lane to the kerb */
 const GUTTER = 0.8

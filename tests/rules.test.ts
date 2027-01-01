@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { cityProjection } from '../src/core/geo.ts'
 import { debugInfo } from '../src/debug/info.ts'
-import { parseLocations } from '../src/debug/locations.ts'
-import { Drive, wrapAngle } from '../src/core/drive.ts'
+import { parseCoordinates, parseLocations } from '../src/debug/locations.ts'
+import { CAR_SIDE, Drive, wrapAngle } from '../src/core/drive.ts'
 import { FLAG, type PackedEdge } from '../src/core/format.ts'
 import { across, measureKerbs, type Shape } from '../scripts/measure-kerbs.ts'
 import { closeUnderpasses } from '../scripts/underpasses.ts'
@@ -137,7 +137,7 @@ describe('car control', () => {
     const still = new Drive(square(), { x: 100, z: 0, heading: Math.PI / 2, edge: 0 })
     run(still, 2, { steer: 1, gas: false, brake: false, handbrake: false })
     expect(still.heading).toBeCloseTo(Math.PI / 2, 9)
-    expect(still.wheelAngle).toBeGreaterThan(0.5)
+    expect(still.wheelAngle).toBeGreaterThan(0.4)
     // Nose against the wall, full throttle: the wheels cannot roll either.
     const stuck = new Drive(square(), { x: 100, z: 0, heading: 0, edge: 0 })
     run(stuck, 3)
@@ -641,8 +641,8 @@ describe('street plates', () => {
   })
   // The normal view, with the car at 0, 0 going north
   const camera = new PerspectiveCamera(46, 1.6, 1, 1400)
-  camera.position.set(0, 47, 37)
-  camera.lookAt(0, 0, -13)
+  camera.position.set(0, 33, 26)
+  camera.lookAt(0, 0, -9)
   camera.updateMatrixWorld()
   const toTheRight = (yaw: number, at: Vector3) => {
     const [a, b] = [-1, 1].map((s) => new Vector3(at.x + Math.cos(yaw) * s, at.y + 2.6, at.z - Math.sin(yaw) * s).project(camera)) as [Vector3, Vector3]
@@ -770,6 +770,12 @@ describe('debug locations', () => {
     expect(() => parseLocations([{ ...ok, name: ' ' }])).toThrow()
     expect(() => parseLocations({})).toThrow()
   })
+  it('read pasted coordinates', () => {
+    const spot = { lat: 50.075363, lon: 14.445835 }
+    for (const text of ['50.075363, 14.445835', ' 50.075363 14.445835\n', '50.075363,14.445835', '50.075363N, 14.445835E', '50.075363° N, 14.445835° E']) expect(parseCoordinates(text)).toEqual(spot)
+    expect(parseCoordinates('gps 50.093475, 14.432341  alt 183.2  heading 85')).toEqual({ lat: 50.093475, lon: 14.432341, alt: 183.2, heading: 85 })
+    for (const text of ['', 'Korunní', '50.075363', '50,075363', '95, 14', '50.1, 14.4, 3']) expect(parseCoordinates(text)).toBeNull()
+  })
 })
 
 describe('road outline', () => {
@@ -817,7 +823,7 @@ describe('road border', () => {
       d.step(1 / 60, { ...gas, steer: 0.25 })
       if (d.x < 125 || d.z < 3) continue
       const drawn = side(d.border.lines).reduce((a, b) => (Math.abs(b[0] - d.x) < Math.abs(a[0] - d.x) ? b : a))[2]
-      most = Math.max(most, d.z + CAR_HALF - drawn)
+      most = Math.max(most, d.z + CAR_SIDE - drawn)
     }
     expect(d.x).toBeGreaterThan(125)
     expect(most).toBeLessThan(0.15)

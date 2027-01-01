@@ -317,12 +317,16 @@ function run({ data, graph, proj, world }: Awaited<ReturnType<typeof load>>) {
         go: (l) => {
           const [x, z] = proj.fromLonLat(l.lon, l.lat)
           const road = roadAt(graph, x, z, l.alt)
-          if (!road) { console.warn(`No road near "${l.name}"`); return }
+          if (!road) return false
+          // Pasted coordinates can be beside the road.
+          const p = graph.project(road, x, z), onRoad = p.d <= graph.reach(road, p, x, z)
+          const heading = l.heading === undefined ? Math.atan2(p.tx, -p.tz) : (l.heading * Math.PI) / 180
           if (phase !== 'drive') begin(trip)
-          drive = new Drive(graph, { x, z, heading: (l.heading * Math.PI) / 180, edge: road.id })
+          drive = new Drive(graph, { x: onRoad ? x : p.x, z: onRoad ? z : p.z, heading, edge: road.id })
           still = hintLeft = 0
           world.hint(null)
           world.cut()
+          return true
         },
       })
       const stamp = `${city.id} ${data.builtFrom} ${data.edges.length}`

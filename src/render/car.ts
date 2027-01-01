@@ -19,6 +19,9 @@ function cabin(m: THREE.Material) {
   return c
 }
 
+/** The model is built a bit bigger than the cars in the photo. This makes it as long as them, about 3.9 m. */
+export const CAR_SIZE = 0.875
+
 export interface CarModel {
   root: THREE.Group
   front: THREE.Object3D[]
@@ -27,7 +30,7 @@ export interface CarModel {
   beacons: THREE.MeshBasicMaterial[]
 }
 
-/** Faces north (-z). About 4.5 m long, then scaled up a little so it reads from above. */
+/** Faces north (-z). The parts below add up to 4.5 m, then `CAR_SIZE` scales them. */
 export function makeCar(kind: 'taxi' | 'police'): CarModel {
   const root = new THREE.Group()
   const body = new THREE.Group()
@@ -91,8 +94,8 @@ export function makeCar(kind: 'taxi' | 'police'): CarModel {
     new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false }),
   )
   shadow.position.y = 0.12
-  body.scale.setScalar(1.25)
-  shadow.scale.setScalar(1.25)
+  body.scale.setScalar(CAR_SIZE)
+  shadow.scale.setScalar(CAR_SIZE)
   root.add(shadow, body)
   root.traverse((o) => { o.renderOrder = 3 })
   root.rotation.order = 'YXZ'

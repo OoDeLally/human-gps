@@ -16,10 +16,21 @@ interface Loaded { lines: Line[]; rasters: Raster[]; proj: Projection }
 interface Pixels { data: Float32Array; w: number; h: number; west: number; north: number; rx: number; ry: number }
 interface OsmWay { type: string; id: number; lat?: number; lon?: number; nodes?: number[]; geometry?: { lat: number; lon: number }[]; tags?: Record<string, string> }
 
+/** The tags only tell the side of the street, so the line is drawn this far from the road line, in metres */
+const TAG_ASIDE = 2.5
+
+/** A line beside another one. Negative is left of its direction. */
+function aside(line: [number, number][], by: number): number[] {
+  return line.flatMap(([x, z], i) => {
+    const [ax, az] = line[Math.max(0, i - 1)]!, [bx, bz] = line[Math.min(line.length - 1, i + 1)]!, l = Math.hypot(bx - ax, bz - az) || 1
+    return [x - ((bz - az) / l) * by, z + ((bx - ax) / l) * by]
+  })
+}
+
 const loaded = new Map<string, Promise<Loaded>>()
 const rasters = new Map<string, Promise<Pixels>>()
 
-const SURVEY: Record<Surface['kind'], SourceId> = { road: 'surveyRoad', parking: 'surveyRoad', island: 'surveyIsland', barrier: 'surveyBarrier', tram: 'surveyTram' }
+const SURVEY: Record<Surface['kind'], SourceId> = { road: 'surveyRoad', parking: 'surveyParking', island: 'surveyIsland', barrier: 'surveyBarrier', tram: 'surveyTram' }
 
 async function open(file: string) {
   const b = await readFile(file), image = await (await fromArrayBuffer(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer)).getImage()
@@ -48,7 +59,17 @@ async function load(id: string): Promise<Loaded> {
   await Promise.all(files.map(async (f) => {
     if (f === 'roads.json') {
       const { elements } = await json<{ elements: OsmWay[] }>(f), at = new Map(elements.filter((e) => e.type === 'node').map((n) => [n.id, proj.fromLonLat(n.lon!, n.lat!)]))
-      for (const w of elements) if (w.type === 'way') add('osmRoad', w.nodes!.flatMap((n) => at.get(n)!))
+      for (const w of elements) if (w.type === 'way') {
+        const line = w.nodes!.map((n) => at.get(n)!)
+        add('osmRoad', line.flat())
+        for (const [side, by] of [['left', -TAG_ASIDE], ['right', TAG_ASIDE]] as const) {
+          const kind = w.tags![`parking:${side}`] ?? w.tags!['parking:both']
+          // Separate ones are areas of their own.
+          if (kind && !['no', 'none', 'separate'].includes(kind)) add('osmParkingTag', aside(line, by))
+        }
+      }
+    } else if (f === 'parking.json') {
+      for (const w of (await json<{ elements: OsmWay[] }>(f)).elements) add('osmParking', shape(w))
     } else if (f === 'trams.json') {
       for (const w of (await json<{ elements: OsmWay[] }>(f)).elements) add('osmTram', shape(w))
     } else if (f === 'pavements.json') {

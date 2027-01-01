@@ -1,9 +1,9 @@
 import * as THREE from 'three'
 
 const MAX = 900
-const WIDTH = 0.17
-const TRACK = 1.05
-const REAR = 1.75
+const WIDTH = 0.12
+const TRACK = 0.74
+const REAR = 1.23
 
 /** Rubber left behind by the rear tyres. Old marks are overwritten. */
 export class SkidMarks {
