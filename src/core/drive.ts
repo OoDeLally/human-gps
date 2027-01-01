@@ -1,5 +1,6 @@
 import { Border, MOST_IN } from './border.ts'
 import { CAR_HALF, type Edge, type Graph, type Projected } from './graph.ts'
+import type { RoadShape } from './road-shape.ts'
 
 export interface Controls {
   /** -1 left to 1 right */
@@ -129,21 +130,24 @@ export class Drive {
     this.x += Math.sin(this.course + drift) * step
     this.z -= Math.cos(this.course + drift) * step
 
-    let hits = this.hits(this.g.reachable(this.edge, this.x, this.z, REACH))
-    // Smoothing never moves the edge further in than this, so most of the time it doesn't matter.
-    const clear = hits.some((h) => h.p.d <= this.g.reach(h.e, h.p, this.x, this.z) - MOST_IN)
-    if (!clear) {
-      this.border.update(this.edge, this.x, this.z)
-      // The same roads as the edge, or the car could cross an island to a road that is not in the list.
-      hits = this.hits(this.border.roads)
+    let hits = this.hits(this.g.reachable(this.edge, this.x, this.z, REACH)), inside: Hit[], hit: Hit
+    if (this.g.shape) ({ inside, hit } = this.keepInside(this.g.shape, hits, dt))
+    else {
+      // Smoothing never moves the edge further in than this, so most of the time it doesn't matter.
+      const clear = hits.some((h) => h.p.d <= this.g.reach(h.e, h.p, this.x, this.z) - MOST_IN)
+      if (!clear) {
+        this.border.update(this.edge, this.x, this.z)
+        // The same roads as the edge, or the car could cross an island to a road that is not in the list.
+        hits = this.hits(this.border.roads)
+      }
+      const slack = clear ? 0 : this.border.slack(this.x, this.z, this.past(hits, this.x, this.z)) + SLIM
+      inside = hits.filter((h) => h.p.d <= this.g.reach(h.e, h.p, this.x, this.z) + slack)
+      hit = inside.length
+        ? inside.reduce((a, b) => (this.cost(b) < this.cost(a) ? b : a))
+        : hits.reduce((a, b) => (b.p.d - this.g.reach(b.e, b.p, this.x, this.z) < a.p.d - this.g.reach(a.e, a.p, this.x, this.z) ? b : a))
+      if (inside.length) this.touching = false
+      else this.scrape(hits, hit, slack, dt)
     }
-    const slack = clear ? 0 : this.border.slack(this.x, this.z, this.past(hits, this.x, this.z)) + SLIM
-    const inside = hits.filter((h) => h.p.d <= this.g.reach(h.e, h.p, this.x, this.z) + slack)
-    const hit = inside.length
-      ? inside.reduce((a, b) => (this.cost(b) < this.cost(a) ? b : a))
-      : hits.reduce((a, b) => (b.p.d - this.g.reach(b.e, b.p, this.x, this.z) < a.p.d - this.g.reach(a.e, a.p, this.x, this.z) ? b : a))
-    if (inside.length) this.touching = false
-    else this.scrape(hits, hit, slack, dt)
     this.settle(hit)
 
     const moved = Math.hypot(this.x - ox, this.z - oz)
@@ -154,6 +158,29 @@ export class Drive {
     const n = this.trail.length
     if (Math.hypot(this.x - this.trail[n - 2]!, this.z - this.trail[n - 1]!) > 6) this.trail.push(this.x, this.z)
     return this.police(inside, moved)
+  }
+
+  /** Keeps the side of the car at the line that is drawn, and finds the road it is on. */
+  private keepInside(shape: RoadShape, hits: Hit[], dt: number): { inside: Hit[]; hit: Hit } {
+    const deep = (h: Hit) => shape.depth(h.e, h.p.along, this.x, this.z)
+    const free = hits.some((h) => deep(h) > CAR_SIDE + 0.1) && !shape.islandsNear(this.x, this.z, 8).length
+    if (!free) {
+      this.border.update(this.edge, this.x, this.z)
+      let nx = 0, nz = 0, touch = false
+      for (let i = 0; i < 4; i++) {
+        const at = this.border.nearest(this.x, this.y, this.z)
+        if (!at || at.d >= CAR_SIDE - 0.005) break
+        if (!touch) { nx = at.nx; nz = at.nz; touch = true }
+        this.x -= at.nx * (CAR_SIDE - at.d)
+        this.z -= at.nz * (CAR_SIDE - at.d)
+      }
+      if (touch) { this.rub(nx, nz, dt); hits = hits.map((h) => ({ e: h.e, p: this.g.project(h.e, this.x, this.z) })) }
+      else this.touching = false
+    } else this.touching = false
+    // On the corner of a junction the car is on none of them. Then it is the closest one.
+    const inside = hits.filter((h) => deep(h) > 0), among = inside.length ? inside : hits
+    const hit = among.reduce((a, b) => (inside.length ? this.cost(b) < this.cost(a) : deep(b) > deep(a)) ? b : a)
+    return { inside, hit }
   }
 
   /** The roads from a list that the car can be on here */
@@ -269,6 +296,11 @@ export class Drive {
     }
     this.x = x
     this.z = z
+    this.rub(nx, nz, dt)
+  }
+
+  /** Touching the edge costs speed. `nx`, `nz` point out of the road. */
+  private rub(nx: number, nz: number, dt: number): void {
     const dir = this.speed < 0 ? -1 : 1
     const into = Math.max(0, (Math.sin(this.course) * nx - Math.cos(this.course) * nz) * dir)
     const before = Math.abs(this.speed)

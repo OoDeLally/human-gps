@@ -1,5 +1,6 @@
 import type { Edge, Graph } from './graph.ts'
-import { CAR_HALF, roadOutline } from './outline.ts'
+import { CAR_HALF, LEVEL, roadOutline } from './outline.ts'
+import { shapeOutline } from './shape-outline.ts'
 import { smoothCurve } from './smooth.ts'
 
 export const REACH = 80
@@ -63,10 +64,28 @@ export class Border {
     if (edge.id === this.at.edge && Math.hypot(x - this.at.x, z - this.at.z) < REBUILD_AFTER) return
     this.at = { x, z, edge: edge.id }
     this.roads = this.g.reachable(edge, x, z, REACH)
+    this.version++
+    if (this.g.shape) { this.lines = shapeLines(this.g, this.roads, x, z); return }
     const all = smoothOutline(this.g, this.roads, x, z, REACH)
     this.lines = all.filter((l) => !l.thin)
     this.islands = all.filter((l) => l.thin).map((l) => l.from)
-    this.version++
+  }
+
+  /** The way back onto the road for a car at this height: how far it is from the edge, negative outside, and the direction out. Null far from any edge. */
+  nearest(x: number, y: number, z: number): { d: number; nx: number; nz: number } | null {
+    let best = Infinity, out: { d: number; nx: number; nz: number } | null = null
+    for (const { points, outward, closed } of this.lines) for (let i = closed ? 0 : 1; i < points.length; i++) {
+      const j = (i + points.length - 1) % points.length, [ax, ay, az] = points[j]!, [bx, , bz] = points[i]!
+      if (Math.abs(ax - x) > 6 || Math.abs(az - z) > 6 || Math.abs(ay - y) > LEVEL) continue
+      const ux = bx - ax, uz = bz - az, t = Math.min(1, Math.max(0, ((x - ax) * ux + (z - az) * uz) / (ux * ux + uz * uz || 1)))
+      const dx = x - ax - ux * t, dz = z - az - uz * t, d = Math.hypot(dx, dz)
+      if (d >= best) continue
+      best = d
+      const ox = outward[j]![0] + (outward[i]![0] - outward[j]![0]) * t, oz = outward[j]![1] + (outward[i]![1] - outward[j]![1]) * t, o = Math.hypot(ox, oz) || 1
+      const outside = dx * ox + dz * oz > 0, k = d > 0.05 ? (outside ? 1 : -1) / d : 0
+      out = { d: outside ? -d : d, nx: k ? dx * k : ox / o, nz: k ? dz * k : oz / o }
+    }
+    return out
   }
 
   /**
@@ -95,6 +114,21 @@ export class Border {
   onIsland(x: number, z: number): boolean {
     return this.islands.some((l) => reaches(l, x, z))
   }
+}
+
+/** The edge from the shapes of the roads. They are smooth already, so it only gets even points and heights. */
+function shapeLines(g: Graph, roads: Edge[], x: number, z: number): Line[] {
+  const { segments, outward } = shapeOutline(g, g.shape!, roads, x, z, REACH)
+  // Closed lines this short are gaps between two shapes, and no islands.
+  return chains(segments, outward).filter(({ rows, closed }) => !closed || rows.length > 6).map(({ rows, closed }) => {
+    const even = resample(rows, closed), height = level(even.map((p) => p[1]!), closed)
+    return {
+      closed, thin: false, moved: even.map(() => 0),
+      points: even.map((p, i): [number, number, number] => [p[0]!, height[i]!, p[2]!]),
+      outward: even.map((p): [number, number] => { const l = Math.hypot(p[3]!, p[4]!) || 1; return [p[3]! / l, p[4]! / l] }),
+      from: even.map((p): [number, number] => [p[0]!, p[2]!]),
+    }
+  })
 }
 
 /** More than any road is wide, so nothing stops the car */

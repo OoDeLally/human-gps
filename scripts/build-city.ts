@@ -2,6 +2,7 @@
  * Turns public data into the static files one city needs:
  *   public/cities/<id>/city.json    road graph and places (OpenStreetMap, ODbL)
  *   public/cities/<id>/kerbs.bin    distance to the kerbs along every road (Uint8, decimetres)
+ *   public/cities/<id>/roads.bin    shape of every road (see scripts/roads/build.ts)
  *   public/cities/<id>/heights.bin  terrain grid, sharper on roads and around tunnel mouths (see src/core/packed-heights.ts)
  *
  * Usage: npm run city -- prague [--refresh]
@@ -20,7 +21,7 @@ import { districtOf, parseBarriers, parseSurfaces, parseTrams, surveyFiles, type
 import { dropCliffs, hasStep, heightAt, isSmooth, raisedParts, raisedRoads, type Raised } from './raised-roads.ts'
 import { openTracks, type Track } from './tram-tracks.ts'
 import { closeUnderpasses } from './underpasses.ts'
-import { parkingOf, roadSides, type Parking } from './road-sides.ts'
+import { parkedOf, parkingOf, roadSides, type Parked, type Parking } from './road-sides.ts'
 import { SPLIT, Terrain, type HeightMeta } from '../src/core/terrain.ts'
 import { approachNodes, cellsAround, cellsOnRoads, sharpenMouths, tunnelMouths } from './tunnel-mouths.ts'
 
@@ -176,7 +177,7 @@ const ways = roads.elements.filter((e) => {
 const uses = new Map<number, number>()
 for (const w of ways) w.nodes!.forEach((n, i, all) => uses.set(n, (uses.get(n) ?? 0) + (i === 0 || i === all.length - 1 ? 2 : 1)))
 
-interface RawEdge { a: number; b: number; inner: number[]; name: string | null; cls: RoadClass; flags: number; half: number; kmh: number; parking: Parking; rails: boolean }
+interface RawEdge { a: number; b: number; inner: number[]; name: string | null; cls: RoadClass; flags: number; half: number; kmh: number; parking: Parking; parked: [Parked | null, Parked | null]; rails: boolean }
 // Limits missing on one piece of a street are taken from the rest of that street.
 const DEFAULT_KMH = 50
 const signed = (t: Record<string, string>) => {
@@ -209,12 +210,13 @@ for (const w of ways) {
   const bridge = !!t.bridge && t.bridge !== 'no'
   const tunnel = !!t.tunnel && t.tunnel !== 'no' && t.tunnel !== 'building_passage'
   const flags = (oneway ? FLAG.oneway : 0) | (tunnel ? FLAG.tunnel : 0) | (bridge ? FLAG.bridge : 0)
-  const parked = parkingOf(t), parking: Parking = reversed ? [parked[1], parked[0]] : parked
+  const [left, right] = parkingOf(t), parking: Parking = reversed ? [right, left] : [left, right]
+  const beside = parkedOf(t), parked = reversed ? [beside[1], beside[0]] as typeof beside : beside
   const nodes = reversed ? [...w.nodes!].reverse() : w.nodes!
   let from = 0
   for (let i = 1; i < nodes.length; i++) {
     if (uses.get(nodes[i]!)! < 2) continue
-    rawEdges.push({ a: nodes[from]!, b: nodes[i]!, inner: nodes.slice(from + 1, i), name: t.name?.replace(/\u00a0/g, ' ') ?? null, cls, flags, half, kmh, parking, rails: hasRails(t) })
+    rawEdges.push({ a: nodes[from]!, b: nodes[i]!, inner: nodes.slice(from + 1, i), name: t.name?.replace(/\u00a0/g, ' ') ?? null, cls, flags, half, kmh, parking, parked, rails: hasRails(t) })
     from = i
   }
 }
@@ -550,6 +552,9 @@ const data: CityData = {
 await writeFile(`${out}/city.json`, JSON.stringify(data))
 await writeFile(`${out}/heights.bin`, await packHeights(terrain.data, terrain.meta))
 await writeFile(`${out}/kerbs.bin`, kerbLines.data)
+// The shapes of the roads are made from the finished city, see scripts/roads.
+await writeFile(`${raw}/for-roads.json`, JSON.stringify({ rails, tracks, parked: kept.map((e) => e.parked) }))
+await import('./roads/build.ts')
 
 const km = graph.edges.reduce((s, e) => s + e.len, 0) / 1000
 console.log(`${city.name}: ${edges.length} road pieces, ${km.toFixed(0)} km, ${names.length} street names`)

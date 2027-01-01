@@ -3,7 +3,7 @@ import pc from 'polygon-clipping'
 import { chromium } from 'playwright-core'
 import { g, proj, shapes, streets, pkaShapes, islands } from './data.ts'
 import { stripe, type Stripe } from './stripe.ts'
-import { corners, indexOf, type P } from './corner.ts'
+import { around, corners, indexOf, type P } from './corner.ts'
 async function tile(Z: number, a: number, b: number): Promise<Buffer> {
   for (let t = 0; ; t++) try { const r = await fetch(`https://ags.cuzk.gov.cz/arcgis1/rest/services/ORTOFOTO_WM/MapServer/tile/${Z}/${b}/${a}`, { signal: AbortSignal.timeout(8000) }); return Buffer.from(await r.arrayBuffer()) } catch { if (t === 2) { console.log('no photo', a, b); return Buffer.alloc(0) } await new Promise((r) => setTimeout(r, 1500)) }
 }
@@ -19,10 +19,10 @@ const fig = await Promise.all(SP.map(async ([name, lat, lon, R, br]) => { const 
   // In short pieces, so only the part around here is joined
   const rings: P[][] = strips.flatMap((t: Stripe) => { const o: P[][] = []; for (let i = 0; i + 1 < t.x.length; i += 12) { const j = Math.min(t.x.length - 1, i + 12), A: P[] = [], B: P[] = []; for (let k = i; k <= j; k++) { A.push([t.x[k]! + t.nx[k]! * t.r[k]!, t.z[k]! + t.nz[k]! * t.r[k]!]); B.push([t.x[k]! - t.nx[k]! * t.l[k]!, t.z[k]! - t.nz[k]! * t.l[k]!]) } const q = [...A, ...B.reverse()]; q.push(q[0]!); o.push(mm(q)) } return o }).filter(box)
   const nodes = [...new Set(near.flatMap((e) => [e.a, e.b]))].filter((n) => g.byNode[n]!.length > 2 && Math.hypot(g.nodeX[n]! - cx, g.nodeZ[n]! - cz) < R * 1.6), cs = nodes.map((n) => ({ n, ...corners(ix, n) }))
-  for (const { n, curves } of cs) for (const c of curves) { const q: P[] = [[g.nodeX[n]!, g.nodeZ[n]!], ...c, [g.nodeX[n]!, g.nodeZ[n]!]]; rings.push(mm(q)) }
+  for (const { n, curves } of cs) for (const c of curves) { const q = around(n, c); rings.push(mm([...q, q[0]!])) }
   let whole = pc.union([rings[0]!] as any, ...(rings.slice(1).map((r) => [r]) as any)) as any as P[][][]
   const isl = islands.map((r) => { const o: P[] = []; for (let i = 0; i < r.length; i += 2) o.push([r[i]!, r[i + 1]!]); return mm(o) }).filter(box); if (isl.length) whole = pc.difference(whole as any, ...(isl.map((r) => [r]) as any)) as any
-  console.log(name, 'corners', cs.reduce((s, c) => s + c.want, 0), 'curves', cs.reduce((s, c) => s + c.curves.length, 0))
+  console.log(name, 'corners', cs.reduce((s, c) => s + c.want, 0), 'curves', cs.reduce((s, c) => s + c.got, 0))
   const w = R / 200, path = (r: ArrayLike<number>, c: string) => { let o = 'M'; for (let i = 0; i < r.length; i += 2) o += `${i ? 'L' : ''}${r[i]} ${r[i + 1]}`; return `<path d="${o}" fill="none" stroke="${c}" stroke-width="${w}"/>` }, inb = (r: ArrayLike<number>) => { for (let i = 0; i < r.length; i += 2) if (Math.abs(r[i]! - cx) < R * 2 && Math.abs(r[i + 1]! - cz) < R * 2) return true; return false }
   const raw = shapes.filter((s) => s.kind === 'road' || s.kind === 'parking').flatMap((s) => s.rings.filter(inb).map((r) => path(r, s.kind === 'road' ? '#00e5ff' : '#ffb300'))).join('') + pkaShapes.filter(inb).map((r: any) => path(r, '#ffd8a8')).join('') + near.map((e) => path(e.pts, '#ff00e6')).join('')
   const d = whole.flat().map((r: P[]) => `M${r.map((p) => p.join(' ')).join('L')}Z`).join('')

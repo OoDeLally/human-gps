@@ -38,6 +38,16 @@ export function parkingOf(t: Record<string, string>): Parking {
   }) as Parking
 }
 
+/** Where cars park on one side of a road, and how, from its tags */
+export interface Parked { kind: string; how: string }
+/** Parking on the left and right of a road. Null where there is none, or where the map draws it as an area of its own. */
+export function parkedOf(t: Record<string, string>): [Parked | null, Parked | null] {
+  return (['left', 'right'] as const).map((side) => {
+    const get = (what: string) => t[`parking:${side}${what}`] ?? t[`parking:both${what}`], kind = get('')
+    return kind && !['no', 'none', 'separate'].includes(kind) ? { kind, how: get(':orientation') ?? 'parallel' } : null
+  }) as [Parked | null, Parked | null]
+}
+
 const median = (l: number[]) => { const s = [...l].sort((a, b) => a - b), m = s.length >> 1; return s.length % 2 ? s[m]! : (s[m - 1]! + s[m]!) / 2 }
 
 /** For every road: how far the middle of the car can go to the left and right, in dm. */

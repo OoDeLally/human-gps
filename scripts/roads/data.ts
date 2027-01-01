@@ -5,23 +5,62 @@ import { Terrain } from '../../src/core/terrain.ts'
 import { unpackHeights } from '../../src/core/packed-heights.ts'
 import { cityProjection } from '../../src/core/geo.ts'
 import { prague } from '../../src/cities/prague.ts'
-import { Ground, type Shape } from '../measure-kerbs.ts'
+import { Ground, middleBarriers, type Shape } from '../measure-kerbs.ts'
+import type { Parked } from '../road-sides.ts'
+import { openTracks } from '../tram-tracks.ts'
+import { closeUnderpasses } from '../underpasses.ts'
 const R = new URL('../../', import.meta.url).pathname
 export const proj = cityProjection(prague.bbox)
 export const city = JSON.parse(readFileSync(R + 'public/cities/prague/city.json', 'utf8'))
 const hb = readFileSync(R + 'public/cities/prague/heights.bin')
 const un = await (unpackHeights as any)(hb.buffer.slice(hb.byteOffset, hb.byteOffset + hb.byteLength), city.heights)
 export const terrain = new Terrain(city.heights, un)
-export const g = new Graph(city, terrain)
+/** With the widths that tunnels and bridges are built with */
+export const g = new Graph(city, terrain, readFileSync(R + 'public/cities/prague/kerbs.bin'))
 export const shapes: Shape[] = []
-for (const f of readdirSync(R + 'data/raw/prague')) if (/^survey-\d+\.json$/.test(f))
+for (const f of readdirSync(R + 'data/raw/prague')) if (/^(survey|trams|barriers)-\d+\.json$/.test(f))
   for (const s of JSON.parse(readFileSync(R + 'data/raw/prague/' + f, 'utf8'))) shapes.push({ kind: s.kind, level: s.level, rings: s.rings.map((r: number[]) => {
     const o = new Float64Array(r.length); for (let i = 0; i < r.length; i += 2) o.set(proj.fromLonLat(r[i]!, r[i + 1]!), i); return o }) })
+/** Written by build-city.ts: which streets have rails in their lanes, all tram tracks, and the parking tags of every road */
+const { rails, tracks, parked } = JSON.parse(readFileSync(R + 'data/raw/prague/for-roads.json', 'utf8'))
+/** The survey with the tracks that cars can use, and with underpasses that end at their mouths */
+const fixed = openTracks(g, closeUnderpasses(g, shapes), rails, tracks)
+
+/** Walls and barriers, as short lines on a grid */
+class Walls {
+  private readonly cells = new Map<number, number[]>()
+  constructor(lines: Shape[]) {
+    for (const { rings } of lines) for (const r of rings) for (let i = 0; i + 3 < r.length; i += 2) {
+      const n = Math.max(1, Math.ceil(Math.hypot(r[i + 2]! - r[i]!, r[i + 3]! - r[i + 1]!) / 4)), at = (k: number) => [r[i]! + ((r[i + 2]! - r[i]!) * k) / n, r[i + 1]! + ((r[i + 3]! - r[i + 1]!) * k) / n] as const
+      for (let k = 0; k < n; k++) { const a = at(k), b = at(k + 1), c = this.key((a[0] + b[0]) / 2, (a[1] + b[1]) / 2), list = this.cells.get(c); if (list) list.push(...a, ...b); else this.cells.set(c, [...a, ...b]) }
+    }
+  }
+  private key(x: number, z: number): number { return Math.floor(x / 8) * 100003 + Math.floor(z / 8) }
+  /** Distance to the first one on the way, or `far` */
+  first(x: number, z: number, dx: number, dz: number, far: number): number {
+    let best = far
+    const seen = new Set<number>()
+    for (let d = 0; d <= far + 4; d += 4) for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
+      const c = this.key(x + dx * d + i * 8, z + dz * d + j * 8)
+      if (seen.has(c)) continue
+      seen.add(c)
+      const l = this.cells.get(c) ?? []
+      for (let q = 0; q < l.length; q += 4) {
+        const ax = l[q]! - x, az = l[q + 1]! - z, vx = l[q + 2]! - l[q]!, vz = l[q + 3]! - l[q + 1]!, den = dx * vz - dz * vx
+        if (Math.abs(den) < 1e-9) continue
+        const t = (ax * vz - az * vx) / den, u = (ax * dz - az * dx) / den
+        if (u >= 0 && u <= 1 && t > 0 && t < best) best = t
+      }
+    }
+    return best
+  }
+}
 /** Distance to where the surface stops for more than .3 m, NaN if not on it */
-export function cast(gr: { has(x: number, z: number): boolean }, x: number, z: number, dx: number, dz: number, far = 20): number {
+export function cast(gr: Has, x: number, z: number, dx: number, dz: number, far = 20): number {
   let last = -1
-  for (let d = 0; d <= far; d += 0.1) { if (gr.has(x + dx * d, z + dz * d)) last = d; else if (d - last > 0.35) return last < 0 ? NaN : last }
-  return far
+  const end = (d: number) => (gr.walls ? gr.walls.first(x, z, dx, dz, d) : d)
+  for (let d = 0; d <= far; d += 0.1) { if (gr.has(x + dx * d, z + dz * d)) last = d; else if (d - last > 0.35) return last < 0 ? NaN : end(last) }
+  return end(far)
 }
 export interface Link { e: Edge; fwd: boolean }
 /** Streets: pieces joined end to end where they go straight on */
@@ -31,10 +70,11 @@ export function streets(): Link[][] {
   g.byNode.forEach((ids, n) => {
     const c: [number, number, number][] = []
     for (const i of ids) for (const j of ids) if (i < j) {
-      const a = g.edges[i]!, b = g.edges[j]!; if (a.a === a.b || b.a === b.b) continue
+      const a = g.edges[i]!, b = g.edges[j]!; if (a.a === a.b || b.a === b.b || i === j) continue
       if (a.oneway && b.oneway && (a.b === n) === (b.b === n)) continue
       const u = dir(a, n), v = dir(b, n), s = -(u[0]! * v[0]! + u[1]! * v[1]!)
-      if (s > 0.8) c.push([s + (a.name === b.name ? 0.3 : 0) + (a.oneway === b.oneway ? 0.1 : 0) + (a.cls === b.cls ? 0.05 : 0), i, j])
+      // Where only one road goes on, it is the same street however sharp the bend
+      if (s > 0.8 || ids.length === 2) c.push([s + (a.name === b.name ? 0.3 : 0) + (a.oneway === b.oneway ? 0.1 : 0) + (a.cls === b.cls ? 0.05 : 0), i, j])
     }
     const used = new Set<number>()
     for (const [, i, j] of c.sort((p, q) => q[0] - p[0])) { if (used.has(i) || used.has(j)) continue; used.add(i); used.add(j)
@@ -51,14 +91,26 @@ export function streets(): Link[][] {
   return out
 }
 // ---- what a car can use: road, with small islands filled, minus parking
-const areaOf = (r: ArrayLike<number>) => { let a = 0; for (let i = 0; i < r.length; i += 2) { const j = (i + 2) % r.length; a += r[i]! * r[j + 1]! - r[j]! * r[i + 1]! } return Math.abs(a) / 2 }
-const SMALL = 250
-const filled = (lv: (l: number) => boolean) => new Ground(shapes.filter((s) => lv(s.level) && (s.kind === 'road' || (s.kind === 'island' && areaOf(s.rings[0]!) < SMALL))).map((s) => ({ ...s, kind: 'road', rings: s.rings.filter((r, i) => !i || areaOf(r) > SMALL) })) as any)
+export const areaOf = (r: ArrayLike<number>) => { let a = 0; for (let i = 0; i < r.length; i += 2) { const j = (i + 2) % r.length; a += r[i]! * r[j + 1]! - r[j]! * r[i + 1]! } return Math.abs(a) / 2 }
+const SMALL = 250, THIN = 2
+/** Area over half the outline */
+export const widthOf = (r: ArrayLike<number>) => { let round = 0; for (let i = 0; i < r.length; i += 2) { const j = (i + 2) % r.length; round += Math.hypot(r[j]! - r[i]!, r[j + 1]! - r[i + 1]!) } return (2 * areaOf(r)) / (round || 1) }
+/** Islands that don't shape the road around them: small ones, and thin ones that a car can drive over */
+const inRoad = (r: ArrayLike<number>) => areaOf(r) < SMALL || widthOf(r) < THIN
+const filled = (lv: (l: number) => boolean) => new Ground(fixed.filter((s) => lv(s.level) && (s.kind === 'road' || s.kind === 'tram' || (s.kind === 'island' && inRoad(s.rings[0]!)))).map((s) => ({ ...s, kind: 'road', rings: s.rings.filter((r, i) => !i || !inRoad(r)) })) as any)
 const f0 = filled((l) => l === 0), f1 = filled((l) => l > 0)
 export const pkaShapes = JSON.parse(readFileSync(R + 'data/raw/prague/parking.json', 'utf8')).elements.filter((e: any) => ['street_side', 'lane', 'on_kerb', 'half_on_kerb'].includes(e.tags.parking) && !(Number(e.tags.layer) < 0)).map((e: any) => new Float64Array(e.geometry.flatMap((p: any) => proj.fromLonLat(p.lon, p.lat))))
 export const pka = new Ground(pkaShapes.map((r: any) => ({ kind: 'parking', level: 0, rings: [r] })) as any)
-export interface Has { has(x: number, z: number): boolean }
-export const kerb0: Has = f0, kerb1: Has = f1
-export const free0: Has = { has: (x, z) => f0.has(x, z) && !pka.has(x, z) }
-/** Islands that stay in the road */
-export const islands = shapes.filter((s) => s.level === 0).flatMap((s) => (s.kind === 'island' ? [s.rings[0]!] : s.kind === 'road' ? s.rings.slice(1) : [])).filter((r) => areaOf(r) < SMALL && areaOf(r) > 3)
+/** How much of the road parked cars take, in metres. In bays and on the pavement (street_side, on_kerb) they take nothing. */
+const takes = (p: Parked | null): number => (p ? ({ lane: 1, yes: 1, half_on_kerb: 0.5 }[p.kind] ?? 0) * (p.how === 'perpendicular' ? 4.8 : p.how === 'diagonal' ? 4.3 : 2) : 0)
+/** The same for the left and right of every road, from its tags */
+export const tagged: [number, number][] = (parked as [Parked | null, Parked | null][]).map(([l, r]) => [takes(l), takes(r)])
+/** Parking in the survey. It lies outside of its roads. */
+export const pks = new Ground(shapes.filter((s) => s.kind === 'parking').map((s) => ({ ...s, kind: 'road' })) as any)
+export interface Has { has(x: number, z: number): boolean; walls?: Walls }
+const walls = (lv: (l: number) => boolean) => new Walls([...fixed, ...middleBarriers(g)].filter((s) => s.kind === 'barrier' && lv(s.level)))
+const w0 = walls((l) => l === 0), w1 = walls((l) => l > 0)
+export const kerb0: Has = { has: (x, z) => f0.has(x, z), walls: w0 }, kerb1: Has = { has: (x, z) => f1.has(x, z), walls: w1 }
+export const free0: Has = { walls: w0, has: (x, z) => f0.has(x, z) && !pka.has(x, z) }
+/** Islands that stay in the road, and stop the car */
+export const islands = shapes.filter((s) => s.level === 0).flatMap((s) => (s.kind === 'island' ? [s.rings[0]!] : s.kind === 'road' ? s.rings.slice(1) : [])).filter((r) => areaOf(r) < SMALL && areaOf(r) > 3 && widthOf(r) >= THIN)

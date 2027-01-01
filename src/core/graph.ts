@@ -1,5 +1,6 @@
 import { FLAG, type CityData, type RoadClass } from './format.ts'
 import { Kerbs } from './kerbs.ts'
+import type { RoadShape } from './road-shape.ts'
 import type { Terrain } from './terrain.ts'
 import { levelDecks, SAME_LEVEL } from './decks.ts'
 
@@ -112,6 +113,8 @@ export class Graph {
   readonly edges: Edge[]
   readonly byNode: number[][]
   readonly terrain: Terrain
+  /** The new shape of the roads. Without it the edge comes from the widths, like before. */
+  shape: RoadShape | null = null
   private readonly grid = new Map<number, number[]>()
   private readonly kerbs: Kerbs | null
   private readonly wide: number[] = []

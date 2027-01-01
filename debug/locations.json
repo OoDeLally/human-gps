@@ -124,5 +124,12 @@
     "lon": 14.39184,
     "heading": 99,
     "alt": 323.9
+  },
+  {
+    "name": "does edg opens the lane correctly",
+    "lat": 50.076246,
+    "lon": 14.444783,
+    "heading": 270,
+    "alt": 257.5
   }
 ]

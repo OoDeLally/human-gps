@@ -267,7 +267,7 @@ it('fades boundary walls in and out', () => {
     for (let i = 0; i < pos.count; i += 2) {
       const x = pos.getX(i), z = pos.getZ(i), p = g.project(e, x, z), q = g.project(left, x, z)
       if (p.along < 75 || p.along > 110) continue
-      if (Math.abs(p.d - g.kerb(e, p, x, z)) < 1) own.push(seen.getX(i))
+      if (Math.abs(g.shape!.depth(e, p.along, x, z)) < 1) own.push(seen.getX(i))
       else if (p.d > 12 && Math.abs(q.d - g.kerb(left, q, x, z)) < 2) other.push(seen.getX(i))
     }
     return { own, other }
@@ -586,7 +586,7 @@ it('never pairs a street in front of a tunnel with one at another level', () => 
   expect(pairs).toBeGreaterThan(8)
 })
 
-it('lets the car cross a thin island without throwing it back', () => {
+it('stops the car at a thin island without throwing it back', () => {
   // At nabrezi Edvarda Benese the two lanes meet 67 m further back, and a barrier starts right behind the island.
   const from = (x: number, z: number, heading: number) => {
     const d = new Drive(g, { edge: 18858, x, z, heading: heading * Math.PI / 180 })
@@ -600,9 +600,13 @@ it('lets the car cross a thin island without throwing it back', () => {
   }
   const { d, jump } = from(-1440.4, -2043.3, 107)
   expect(jump).toBeLessThan(0.3)
-  expect(d.edge.id).toBe(6223)
-  // Other ways over it, also right into the tip of the barrier
-  const e = g.edges[18858]!
+  expect(d.edge.id).toBe(18858)
+  // Before the tip of the island it is one road, and the car can change over.
+  const e = g.edges[18858]!, open = g.pointAt(e, 30)
+  const over = from(open.x, open.z, Math.atan2(open.tx, -open.tz) * 180 / Math.PI + 25)
+  expect(over.jump).toBeLessThan(0.3)
+  expect(over.d.edge.id).toBe(6223)
+  // Other ways into it, also right into the tip of the barrier
   for (const [s, turn] of [[50, 25], [58, 15], [58, 40], [62, 25], [66, 60], [90, 160]] as const) {
     const p = g.pointAt(e, s), heading = Math.atan2(p.tx, -p.tz) * 180 / Math.PI + turn
     expect(from(p.x, p.z, heading).jump, `${s} m, ${turn} degrees`).toBeLessThan(0.5)

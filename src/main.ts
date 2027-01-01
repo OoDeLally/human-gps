@@ -11,6 +11,7 @@ import { Drive, type Controls } from './core/drive.ts'
 import type { CityData } from './core/format.ts'
 import { cityProjection } from './core/geo.ts'
 import { Graph } from './core/graph.ts'
+import { RoadShape } from './core/road-shape.ts'
 import { unpackHeights } from './core/packed-heights.ts'
 import { Terrain } from './core/terrain.ts'
 import { arrived, BUST_COST, HINT_COST, nearestTarget, randomTrip, score, type Level, type Trip } from './core/trips.ts'
@@ -94,13 +95,16 @@ async function load() {
     if (!r.ok) throw new Error(`${f}: HTTP ${r.status}`)
     return r
   }
-  const [data, bin, kerbs] = await Promise.all([
+  const [data, bin, kerbs, roads] = await Promise.all([
     get('city.json').then((r) => r.json() as Promise<CityData>),
     get('heights.bin').then((r) => r.arrayBuffer()),
     get('kerbs.bin').then((r) => r.arrayBuffer()),
+    get('roads.bin').then((r) => r.arrayBuffer()),
     document.fonts.load('600 66px "Barlow Semi Condensed"', 'Aěšč'),
   ])
   const graph = new Graph(data, new Terrain(data.heights, await unpackHeights(new Uint8Array(bin), data.heights)), new Uint8Array(kerbs))
+  // To compare with the edge from before, add ?roads=old to the address.
+  if (new URLSearchParams(location.search).get('roads') !== 'old') graph.shape = new RoadShape(graph, new Uint8Array(roads))
   const proj = cityProjection(city.bbox)
   return { data, graph, proj, world: new World(canvas, city, graph, proj, data.footbridges) }
 }
