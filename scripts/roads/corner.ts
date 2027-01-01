@@ -7,8 +7,11 @@ export const indexOf = (strips: Stripe[]): Index => { const m: Index = new Map()
 const FAR = 30, BITS = 20
 /** A curve starts right at the kerb, so its ends may be this far past it, in metres. In between it stays this far inside, because the game draws it a bit wider. */
 const SLACK = 0.3, INSIDE = 0.1
-/** How far past the kerb a curve can be at t. Where nothing fits otherwise, it is the same all along. */
-const slack = (t: number, loose: boolean) => (loose ? SLACK : SLACK - (SLACK + INSIDE) * Math.min(1, Math.min(t, 1 - t) * 5))
+const slack = (t: number) => SLACK - (SLACK + INSIDE) * Math.min(1, Math.min(t, 1 - t) * 5)
+/** Streets narrower than the smallest road already lie past their kerbs. A curve can start there, up to this far out. */
+const PAST = 1.5
+/** Without a survey there is no kerb to follow. Corners there start this far from where the two sides meet, in metres. */
+const PLAIN = 4
 /** The corner overlaps the road by this much, so no sliver stays open between them */
 const OVERLAP = 0.3
 /** Both sides of a road on its way out of a junction. The inner ones lie a bit further in. */
@@ -59,33 +62,93 @@ const A = (t: number, p: number) => (1 - t) ** 3 + 3 * (1 - t) ** 2 * t * (1 - p
 const PAIRS = W.flatMap((p) => W.map((q) => { let f = 0; for (let k = 0; k < 200; k++) { const t = k / 200, u = t + 1 / 200; f += A(t, p) * A(1 - u, q) - A(u, p) * A(1 - t, q) } return { p, q, f } })).sort((a, b) => b.f - a.f)
 /** Smallest radius along a line, in metres */
 export const radius = (l: P[]) => { let m = Infinity; for (let i = 1; i + 1 < l.length; i++) { const a = l[i - 1]!, b = l[i]!, c = l[i + 1]!, x = Math.hypot(b[0] - a[0], b[1] - a[1]), y = Math.hypot(c[0] - b[0], c[1] - b[1]), z = Math.hypot(c[0] - a[0], c[1] - a[1]), k = Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])); if (k > 1e-9) m = Math.min(m, (x * y * z) / (2 * k)) } return m }
+const at3 = ([a, c, d, b]: Curve, t: number): P => { const w = 1 - t, k0 = w ** 3, k1 = 3 * w * w * t, k2 = 3 * w * t * t, k3 = t ** 3; return [a[0] * k0 + c[0] * k1 + d[0] * k2 + b[0] * k3, a[1] * k0 + c[1] * k1 + d[1] * k2 + b[1] * k3] }
+/** How strict the kerb is: nothing past it, only where the road side itself already is past it, or the usual slack all along */
+type Rule = 'inside' | 'sides' | 'loose'
+/** The points of a curve, or null where it leaves the free surface. `past` is how far its ends already lie outside, and that fades out towards the middle. */
+function fits(c: Curve, free: Has, turn: number, rule: Rule, past: [number, number]): P[] | null {
+  const [a, c1, c2, b] = c, l: P[] = []
+  for (let k = 0; k <= BITS; k++) {
+    const t = k / BITS, w = 1 - t, p = at3(c, t)
+    // Towards the road, at a right angle to the curve
+    const tx = w * w * (c1[0] - a[0]) + 2 * w * t * (c2[0] - c1[0]) + t * t * (b[0] - c2[0]), tz = w * w * (c1[1] - a[1]) + 2 * w * t * (c2[1] - c1[1]) + t * t * (b[1] - c2[1])
+    const h = (turn * (rule === 'loose' ? SLACK + Math.max(0, past[0] * (1 - 2 * t), past[1] * (2 * t - 1)) : slack(t) + Math.max(0, past[0] * (1 - 3 * t), past[1] * (3 * t - 2)))) / (Math.hypot(tx, tz) || 1)
+    if (!free.has(p[0] - tz * h, p[1] + tx * h)) return null
+    l.push(p)
+  }
+  return l
+}
+/** How far every point of a road side lies past the kerb beyond the usual slack. Infinity where that is too far. */
+const pastKerb = (l: P[], free: Has, turn: number) => l.map((p, i) => { const d = inward(l, i); for (let o = 0; o <= PAST; o += 0.3) { const h = (o + SLACK) * turn; if (free.has(p[0] - d[1] * h, p[1] + d[0] * h)) return o } return Infinity })
+/** Whether a spot is on the road of one of these arms */
+const onRoad = (arms: Arm[], x: number, z: number) => arms.some(({ lo, hi }) => { for (let i = 0; i + 1 < lo.length; i++) {
+  // Too far from this metre of the road
+  const a = lo[i]!, b = hi[i]!, dx = (a[0] + b[0]) / 2 - x, dz = (a[1] + b[1]) / 2 - z, reach = Math.hypot(a[0] - b[0], a[1] - b[1]) / 2 + 2
+  if (dx * dx + dz * dz > reach * reach) continue
+  const q = [a, lo[i + 1]!, hi[i + 1]!, b]; let odd = false
+  for (let k = 0; k < 4; k++) { const [ax, az] = q[k]!, [bx, bz] = q[(k + 1) % 4]!; if (az > z !== bz > z && x < ax + ((z - az) / (bz - az)) * (bx - ax)) odd = !odd }
+  if (odd) return true } return false })
+/** Where two road sides cross each other first, in metres along both. Null where they don't. */
+function crossing(u: P[], v: P[]): [number, number] | null {
+  const q = (p: P, r: P, s: P) => (r[0] - p[0]) * (s[1] - p[1]) - (r[1] - p[1]) * (s[0] - p[0])
+  for (let i = 0; i + 1 < u.length; i++) for (let j = 0; j + 1 < v.length; j++) { const a = u[i]!, b = u[i + 1]!, c = v[j]!, d = v[j + 1]!; if (q(a, b, c) * q(a, b, d) < 0 && q(c, d, a) * q(c, d, b) < 0) return [i, j] }
+  return null
+}
+
 /** The curve that adds the most road, with its own pull at each end. */
-export function corner(u: Arm, v: Arm, free: Has, cx: number, cz: number, loose = false): Found | null | 'none' {
+export function corner(u: Arm, v: Arm, free: Has, cx: number, cz: number): Found | null | 'none' {
   let da = v.a - u.a; if (da <= 0) da += 2 * Math.PI
   if (da > 2.75) return null
-  let best: Found | null = null, most = -Infinity
+  // The road lies on this side of the curve, and the same way round for a side that is walked towards the junction.
+  const e0 = inward(u.hi, 4), turn = Math.sign(e0[0] * (u.lo[4]![1] - u.hi[4]![1]) - e0[1] * (u.lo[4]![0] - u.hi[4]![0])) || 1
   // Road area on either side of the curve, seen from the junction, so every pair of ends is compared fairly
   const X = (a: P, b: P) => ((a[0] - cx) * (b[1] - cz) - (a[1] - cz) * (b[0] - cx)) / 2
   const sum = (l: P[], sign: number) => { const o = l.map(() => 0); for (let i = l.length - 2; i >= 0; i--) o[i] = o[i + 1]! + sign * X(l[i + 1]!, l[i]!); return o }, up = sum(u.hi, 1), vp = sum(v.lo, -1)
-  let at = [0, 0]
-  const look = (i: number, j: number) => { const a = u.hi[i]!, b = v.lo[j]!, d = inward(u.hi, i), e = inward(v.lo, j), den = d[0] * e[1] - d[1] * e[0]; if (Math.abs(den) < 0.02) return
-    const s = ((b[0] - a[0]) * e[1] - (b[1] - a[1]) * e[0]) / den, r = ((b[0] - a[0]) * d[1] - (b[1] - a[1]) * d[0]) / den
-    if (s < 0.5 || r < 0.5 || s > 40 || r > 40 || s > 5 * r || r > 5 * s) return
-    const size = (s * r * Math.abs(den)) / 2, c0: P = [a[0] + d[0] * s, a[1] + d[1] * s], base = up[i]! + vp[j]! + X(a, c0) + X(c0, b)
-    for (const { p, q, f } of PAIRS) { if (base + size * f <= most) break
-      const c1: P = [a[0] + d[0] * s * p, a[1] + d[1] * s * p], c2: P = [b[0] + e[0] * r * q, b[1] + e[1] * r * q], l: P[] = []
-      // Radius right at both ends, which the points alone can miss
-      const h1 = s * p, h2 = r * q, o1 = Math.abs(d[0] * (c2[1] - a[1]) - d[1] * (c2[0] - a[0])), o2 = Math.abs(e[0] * (c1[1] - b[1]) - e[1] * (c1[0] - b[0]))
-      if (1.5 * h1 * h1 < ROUND * o1 || 1.5 * h2 * h2 < ROUND * o2) continue
-      let ok = true
-      for (let k = 0; k <= BITS && ok; k++) { const t = k / BITS, w = 1 - t, x = a[0] * w ** 3 + 3 * c1[0] * w * w * t + 3 * c2[0] * w * t * t + b[0] * t ** 3, z = a[1] * w ** 3 + 3 * c1[1] * w * w * t + 3 * c2[1] * w * t * t + b[1] * t ** 3, h = slack(t, loose) / (Math.hypot(cx - x, cz - z) || 1); ok = free.has(x + (cx - x) * h, z + (cz - z) * h); l.push([x, z]) }
-      if (ok && radius(l) >= ROUND) { best = { curve: [a, c1, c2, b], i, j }; most = base + size * f; at = [i, j]; break } } }
-  // Every third pair first, then the ones around the best
-  for (let i = 1; i < u.hi.length; i += 3) for (let j = 1; j < v.lo.length; j += 3) look(i, j)
-  if (!best) for (let i = 1; i < u.hi.length; i++) for (let j = 1; j < v.lo.length; j++) look(i, j)
-  const [p, q] = at as [number, number]
-  for (let i = Math.max(1, p - 2); i <= Math.min(u.hi.length - 1, p + 2); i++) for (let j = Math.max(1, q - 2); j <= Math.min(v.lo.length - 1, q + 2); j++) look(i, j)
-  return best ?? (loose ? plainCorner(u, v, free, cx, cz) : corner(u, v, free, cx, cz, true))
+  const pu = pastKerb(u.hi, free, turn), pv = pastKerb(v.lo, free, -turn), out = (p: number) => Math.min(p, PAST)
+  // What is road already can't be past the kerb.
+  const wide: Has = { has: (x, z) => free.has(x, z) || onRoad([u, v], x, z) }
+  const search = (rule: Rule): Found | null => {
+    let best: Found | null = null, most = -Infinity, at = [0, 0]
+    const look = (i: number, j: number) => { const past: [number, number] = [out(pu[i]!), out(pv[j]!)]; if (rule === 'inside' ? past[0] + past[1] > 0 : rule === 'sides' && pu[i]! + pv[j]! === Infinity) return
+      const a = u.hi[i]!, b = v.lo[j]!, d = inward(u.hi, i), e = inward(v.lo, j), den = d[0] * e[1] - d[1] * e[0]; if (Math.abs(den) < 0.02) return
+      const s = ((b[0] - a[0]) * e[1] - (b[1] - a[1]) * e[0]) / den, r = ((b[0] - a[0]) * d[1] - (b[1] - a[1]) * d[0]) / den
+      if (s < 0.5 || r < 0.5 || s > 40 || r > 40 || s > 5 * r || r > 5 * s) return
+      const size = (s * r * Math.abs(den)) / 2, c0: P = [a[0] + d[0] * s, a[1] + d[1] * s], base = up[i]! + vp[j]! + X(a, c0) + X(c0, b)
+      for (const { p, q, f } of PAIRS) { if (base + size * f <= most) break
+        const c: Curve = [a, [a[0] + d[0] * s * p, a[1] + d[1] * s * p], [b[0] + e[0] * r * q, b[1] + e[1] * r * q], b], [, c1, c2] = c
+        // Radius right at both ends, which the points alone can miss
+        const h1 = s * p, h2 = r * q, o1 = Math.abs(d[0] * (c2[1] - a[1]) - d[1] * (c2[0] - a[0])), o2 = Math.abs(e[0] * (c1[1] - b[1]) - e[1] * (c1[0] - b[0]))
+        if (1.5 * h1 * h1 < ROUND * o1 || 1.5 * h2 * h2 < ROUND * o2) continue
+        const l = fits(c, rule === 'inside' ? free : wide, turn, rule, past)
+        if (l && radius(l) >= ROUND) { best = { curve: c, i, j }; most = base + size * f; at = [i, j]; break } } }
+    // Every third pair first, then the ones around the best
+    for (let i = 1; i < u.hi.length; i += 3) for (let j = 1; j < v.lo.length; j += 3) look(i, j)
+    if (!best) for (let i = 1; i < u.hi.length; i++) for (let j = 1; j < v.lo.length; j++) look(i, j)
+    const [p, q] = at as [number, number]
+    for (let i = Math.max(1, p - 2); i <= Math.min(u.hi.length - 1, p + 2); i++) for (let j = Math.max(1, q - 2); j <= Math.min(v.lo.length - 1, q + 2); j++) look(i, j)
+    return best
+  }
+  /** For two sides that never meet, like in a slight bend between roads of different widths: an S between them */
+  const bent = (): Found | null => {
+    let best: Found | null = null, most = -Infinity
+    for (let i = 1; i < u.hi.length; i += 2) for (let j = 1; j < v.lo.length; j += 2) {
+      const a = u.hi[i]!, b = v.lo[j]!, past: [number, number] = [out(pu[i]!), out(pv[j]!)], d = inward(u.hi, i), e = inward(v.lo, j), x = b[0] - a[0], z = b[1] - a[1], L = Math.hypot(x, z)
+      // Both ends have to run towards each other.
+      if (L < 2 || d[0] * x + d[1] * z < 0.3 * L || e[0] * x + e[1] * z > -0.3 * L) continue
+      for (const p of [0.25, 0.4, 0.55]) for (const q of [0.25, 0.4, 0.55]) {
+        const c: Curve = [a, [a[0] + d[0] * L * p, a[1] + d[1] * L * p], [b[0] + e[0] * L * q, b[1] + e[1] * L * q], b], l = drawn(c)
+        let size = up[i]! + vp[j]!; for (let k = 0; k < BITS; k++) size += X(l[k]!, l[k + 1]!)
+        if (size > most && radius(l) >= ROUND && fits(c, wide, turn, 'loose', past)) { best = { curve: c, i, j }; most = size }
+      }
+    }
+    return best
+  }
+  const found = search('inside') ?? search('sides') ?? search('loose') ?? bent() ?? plainCorner(u, v, wide, cx, cz)
+  if (found !== 'none') return found
+  const at = crossing(u.hi, v.lo), blank = (p: number[], k: number) => p.slice(k + 1).filter((o) => o === Infinity).length > (p.length - k - 1) / 2
+  if (!at || !(blank(pu, at[0]) || blank(pv, at[1]))) return 'none'
+  const i = Math.min(u.hi.length - 1, at[0] + 1 + PLAIN), j = Math.min(v.lo.length - 1, at[1] + 1 + PLAIN)
+  return plainCorner({ ...u, hi: u.hi.slice(0, i + 1) }, { ...v, lo: v.lo.slice(0, j + 1) }, { has: () => true }, cx, cz)
 }
 export function corners(ix: Index, n: number): { curves: Corner[]; want: number; got: number } {
   const arms = armsOf(ix, n), x = g.nodeX[n]!, z = g.nodeZ[n]!, free: Has = free0.has(x, z) ? free0 : { has: (a, b) => free0.has(a, b) || kerb1.has(a, b) }, curves: Corner[] = []; let want = 0, got = 0
