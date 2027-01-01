@@ -1,0 +1,2 @@
+# Built data, 2 MB on a single line. Its diff is unreadable and makes editors lag.
+public/cities/*/city.json -diff

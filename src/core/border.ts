@@ -46,6 +46,8 @@ export interface Line {
  */
 export class Border {
   lines: Line[] = []
+  /** The roads that the edge goes around */
+  roads: Edge[] = []
   /** Outlines of the islands that were left out */
   private islands: [number, number][][] = []
   /** Goes up whenever `lines` changes */
@@ -60,14 +62,18 @@ export class Border {
   update(edge: Edge, x: number, z: number): void {
     if (edge.id === this.at.edge && Math.hypot(x - this.at.x, z - this.at.z) < REBUILD_AFTER) return
     this.at = { x, z, edge: edge.id }
-    const all = smoothOutline(this.g, this.g.reachable(edge, x, z, REACH), x, z, REACH)
+    this.roads = this.g.reachable(edge, x, z, REACH)
+    const all = smoothOutline(this.g, this.roads, x, z, REACH)
     this.lines = all.filter((l) => !l.thin)
     this.islands = all.filter((l) => l.thin).map((l) => l.from)
     this.version++
   }
 
-  /** How much further out the car can go here than the plain widths say. Negative where it is less. */
-  slack(x: number, z: number): number {
+  /**
+   * How much further out the car can go here than the plain widths say. Negative
+   * where it is less. `past` is how far outside of them this spot is.
+   */
+  slack(x: number, z: number, past: number): number {
     let best = Infinity, moved = 0
     for (const { from, moved: m, closed } of this.lines) for (let i = closed ? 0 : 1; i < from.length; i++) {
       const j = (i + from.length - 1) % from.length, [ax, az] = from[j]!, [bx, bz] = from[i]!
@@ -77,10 +83,17 @@ export class Border {
       const d = Math.hypot(ax + ux * t - x, az + uz * t - z)
       if (d < best) { best = d; moved = m[j]! + (m[i]! - m[j]!) * t }
     }
-    // The widths know nothing about islands that were left out. Another kerb beside one still counts.
-    if (best > CAR_HALF && this.islands.some((l) => reaches(l, x, z))) return FREE
     // Only at the edge. In the middle of a junction it has no meaning.
-    return moved * Math.min(1, Math.max(0, (CAR_HALF + MOST_OUT + 3 - best) / 2))
+    const plain = moved * Math.min(1, Math.max(0, (CAR_HALF + MOST_OUT + 3 - best) / 2))
+    if (!this.onIsland(x, z)) return plain
+    // The widths know nothing about islands that were left out. Another kerb beside one still counts,
+    // but only as far as the car is into it. Going by the widths would throw the car back across the island.
+    return best > CAR_HALF ? FREE : Math.max(plain, past - (CAR_HALF - best))
+  }
+
+  /** Whether the car is on an island that was left out, or right beside it */
+  onIsland(x: number, z: number): boolean {
+    return this.islands.some((l) => reaches(l, x, z))
   }
 }
 

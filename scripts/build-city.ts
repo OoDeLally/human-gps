@@ -19,9 +19,10 @@ import { measureKerbs, stopAtCliffs, stopAtWalls, type Shape } from './measure-k
 import { districtOf, parseBarriers, parseSurfaces, parseTrams, surveyFiles, type Surface } from './survey.ts'
 import { dropCliffs, hasStep, heightAt, isSmooth, raisedParts, raisedRoads, type Raised } from './raised-roads.ts'
 import { openTracks, type Track } from './tram-tracks.ts'
+import { closeUnderpasses } from './underpasses.ts'
 import { parkingOf, roadSides, type Parking } from './road-sides.ts'
 import { SPLIT, Terrain, type HeightMeta } from '../src/core/terrain.ts'
-import { cellsAround, cellsOnRoads, sharpenMouths, tunnelMouths } from './tunnel-mouths.ts'
+import { approachNodes, cellsAround, cellsOnRoads, sharpenMouths, tunnelMouths } from './tunnel-mouths.ts'
 
 const args = process.argv.slice(2)
 const refresh = args.includes('--refresh')
@@ -373,13 +374,21 @@ const tracks: Track[] = (parse(tramsBuf).elements as (OsmElement & { geometry?: 
   return line.slice(1).map(([bx, bz], i) => ({ ax: line[i]![0], az: line[i]![1], bx, bz, only }))
 })
 const plain = new Graph({ names, nodes, nodeHeights: noHeights, edges, sides }, coarse)
-const kerbLines = measureKerbs(plain, openTracks(plain, shapes, kept.map((e) => e.rails), tracks))
+const rails = kept.map((e) => e.rails)
+const kerbLines = measureKerbs(plain, openTracks(plain, closeUnderpasses(plain, shapes), rails, tracks))
+/** With underpasses drawn right through, to shape the ground. On top of them it is flat past the kerbs too, up to the portal. */
+const flatTo = measureKerbs(plain, openTracks(plain, shapes, rails, tracks))
 
 // ---------- tunnel mouths ----------
 // The grid smears the wall above a tunnel over the road in front of it, so the
 // road seems to climb before it goes in. Load that ground again, much sharper.
-const flat = new Graph({ names, nodes, nodeHeights: noHeights, edges, sides }, coarse, kerbLines.data)
-const mouths = tunnelMouths(flat)
+const flat = new Graph({ names, nodes, nodeHeights: noHeights, edges, sides }, coarse, flatTo.data)
+const mouths = tunnelMouths(flat), low = approachNodes(flat, mouths)
+/** Height of a node on the ground. A street above a road that was cut in is on the ground from before. */
+const nodeLevel = (ground: Terrain, i: number) => {
+  const x = nodes[i * 2]! / 10, z = nodes[i * 2 + 1]! / 10, h = ground.at(x, z)
+  return low.has(i) ? h : Math.max(h, ground.bank(x, z) ?? h)
+}
 const BLOCK = 32
 const BLOCK_PX = BLOCK * SPLIT
 const blocks = new Map<string, Float32Array>()
@@ -419,17 +428,20 @@ const terrain = sharpenMouths(flat, grid, mouths, (gi, gj) => {
   return valid(v) ? v : null
 }, deckEnds, (ground, flat) => {
   // Before the lanes are made flat, or the ground would be filled up to a kerb that is past a drop.
-  const at = Array.from({ length: nodes.length / 2 }, (_, i) => dm(ground.at(nodes[i * 2]! / 10, nodes[i * 2 + 1]! / 10)))
-  const g = new Graph({ names, nodes, nodeHeights: at, edges, sides }, ground, kerbLines.data)
-  console.log(flat ? `${stopAtWalls(g, kerbLines)} kerbs moved back from a wall` : `${stopAtCliffs(g, kerbLines)} kerbs moved back from a drop`)
-  return g
+  const at = Array.from({ length: nodes.length / 2 }, (_, i) => dm(nodeLevel(ground, i)))
+  const graphWith = (kerbs: typeof kerbLines) => new Graph({ names, nodes, nodeHeights: at, edges, sides }, ground, kerbs.data)
+  const stop = flat ? stopAtWalls : stopAtCliffs
+  console.log(`${stop(graphWith(kerbLines), kerbLines)} kerbs moved back from a ${flat ? 'wall' : 'drop'}`)
+  const wide = graphWith(flatTo)
+  stop(wide, flatTo)
+  return wide
 })
 
 // ---------- road heights ----------
 // Nodes on the ground take the terrain height. Nodes in the middle of a bridge
 // or tunnel are relaxed until each structure runs smoothly between its ends.
 const count = nodes.length / 2
-const nodeHeights = Array.from({ length: count }, (_, i) => terrain.at(nodes[i * 2]! / 10, nodes[i * 2 + 1]! / 10))
+const nodeHeights = Array.from({ length: count }, (_, i) => nodeLevel(terrain, i))
 const grounded = new Uint8Array(count)
 const spans: [number, number, number][] = []
 {

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { prague } from '../src/cities/prague.ts'
 import { Border } from '../src/core/border.ts'
-import { Drive, wrapAngle } from '../src/core/drive.ts'
+import { Drive, WORLD_SPEED, wrapAngle } from '../src/core/drive.ts'
 import { ribs } from '../src/core/footbridges.ts'
 import type { CityData } from '../src/core/format.ts'
 import { cityProjection } from '../src/core/geo.ts'
@@ -584,4 +584,69 @@ it('never pairs a street in front of a tunnel with one at another level', () => 
     }
   }
   expect(pairs).toBeGreaterThan(8)
+})
+
+it('lets the car cross a thin island without throwing it back', () => {
+  // At nabrezi Edvarda Benese the two lanes meet 67 m further back, and a barrier starts right behind the island.
+  const from = (x: number, z: number, heading: number) => {
+    const d = new Drive(g, { edge: 18858, x, z, heading: heading * Math.PI / 180 })
+    let jump = 0
+    for (let i = 0; i < 150; i++) {
+      const ox = d.x, oz = d.z, v = Math.abs(d.speed)
+      d.step(1 / 60, { steer: 0, gas: true, brake: false, handbrake: false })
+      jump = Math.max(jump, Math.hypot(d.x - ox, d.z - oz) - Math.max(v, Math.abs(d.speed)) * WORLD_SPEED / 60)
+    }
+    return { d, jump }
+  }
+  const { d, jump } = from(-1440.4, -2043.3, 107)
+  expect(jump).toBeLessThan(0.3)
+  expect(d.edge.id).toBe(6223)
+  // Other ways over it, also right into the tip of the barrier
+  const e = g.edges[18858]!
+  for (const [s, turn] of [[50, 25], [58, 15], [58, 40], [62, 25], [66, 60], [90, 160]] as const) {
+    const p = g.pointAt(e, s), heading = Math.atan2(p.tx, -p.tz) * 180 / Math.PI + turn
+    expect(from(p.x, p.z, heading).jump, `${s} m, ${turn} degrees`).toBeLessThan(0.5)
+  }
+})
+
+it('follows the real corners above the underpass at Cechuv most', () => {
+  // The survey draws the underpass right across the junction, and that made the edge bulge out by metres.
+  const border = new Border(g)
+  border.update(g.edges[18876]!, -1321.8, -2093.8)
+  const edge = border.lines.flatMap((l) => l.points.filter((p) => p[1] > 195))
+  for (const [x, z] of [[-1324.4, -2087.6], [-1327.4, -2089.2], [-1310, -2090], [-1308.6, -2098.1]] as const)
+    expect(Math.min(...edge.map((p) => Math.hypot(p[0] - x, p[2] - z))), `${x}, ${z}`).toBeLessThan(2)
+})
+
+it('has no gap in the edge of a street above a tunnel mouth', () => {
+  // The underpass at Cechuv most. Its own edge used to take over that of the street above, right over the portal.
+  for (const id of [21443, 18877, 18876, 18868, 18862]) {
+    const e = g.edges[id]!, border = new Border(g), p = g.pointAt(e, 3)
+    border.update(e, p.x, p.z)
+    expect(border.roads.some((r) => r.id === 8081)).toBe(true)
+    const street = border.lines.flatMap((l) => l.points.filter((q) => q[1] > 195.5))
+    for (const [x, z] of [[-1337, -2088.9], [-1338, -2088.7], [-1339, -2088.5]] as const)
+      expect(Math.min(...street.map((q) => Math.hypot(q[0] - x, q[2] - z))), `${x}, ${z} from ${id}`).toBeLessThan(1)
+  }
+})
+
+it('keeps the ground off the lanes between the last street and the portal of a tunnel', () => {
+  // The map starts a tunnel a few metres before its portal. At Cechuv most a slope lay over the left lane there.
+  const mouths = [[6223, 8081, 1], [20740, 8081, -1]] as const
+  for (const [street, tunnel, k] of mouths) {
+    const e = g.edges[tunnel]!, road = g.edges[street]!
+    expect([road.a, road.b]).toContain(k > 0 ? e.a : e.b)
+    for (let s = 0; s <= 2.5; s += 0.5) for (const side of [-1, 1]) {
+      const along = k > 0 ? s : e.len - s, p = g.pointAt(e, along), h = g.heightOn(e, along, p.x, p.z)
+      for (let o = 0; o < g.brink(e, along, side) - 0.2; o += 0.4)
+        expect(g.terrain.at(p.x - p.tz * o * side, p.z + p.tx * o * side) - h, `${street}: ${s} m in, ${o * side} m to the side`).toBeLessThan(0.35)
+    }
+  }
+})
+
+it('keeps a street above a tunnel mouth from dipping into the cut below it', () => {
+  for (const id of [18858, 18868, 22155, 13610, 11206]) {
+    const e = g.edges[id]!, at = (s: number) => { const p = g.pointAt(e, s); return g.heightOn(e, s, p.x, p.z) }
+    for (let s = 0.5; s <= e.len; s += 0.5) expect(Math.abs(at(s) - at(s - 0.5)), `${id} at ${s}`).toBeLessThan(0.35)
+  }
 })

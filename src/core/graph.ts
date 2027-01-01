@@ -92,6 +92,8 @@ export const laneEdge = (lanes: number) => (lanes * LANE) / 2
 /** Where the lines between the lanes are, in metres right of the centre line. */
 export const laneLines = (lanes: number) => Array.from({ length: lanes - 1 }, (_, i) => (i + 1 - lanes / 2) * LANE)
 
+/** Ground this far above the ground below it is another level, in metres */
+const TWO_LEVELS = 1
 const CELL = 100
 /** Widest strip between two directions that still counts as one street, in metres */
 const TWIN_GAP = 12
@@ -125,6 +127,8 @@ export class Graph {
   private readonly joints: { half: number; over: number }[] = []
   /** Tunnel mouths by node, with the direction into the tunnel */
   private readonly mouths = new Map<number, { x: number; z: number; nx: number; nz: number }[]>()
+  /** Answers of `isAbove` */
+  private readonly above = new Map<Edge, boolean>()
 
   constructor(data: Pick<CityData, 'names' | 'nodes' | 'nodeHeights' | 'edges' | 'sides' | 'decks'>, terrain: Terrain, kerbs?: Uint8Array) {
     this.terrain = terrain
@@ -185,6 +189,7 @@ export class Graph {
     }
     const { decks, nodes } = levelDecks(this, data.decks)
     for (const [n, h] of nodes) this.nodeH[n] = h
+    this.above.clear()
     this.decks = decks
     for (const e of this.edges) if (e.bridge) this.forks.set(e, this.forksOf(e))
   }
@@ -222,8 +227,34 @@ export class Graph {
   private onTop(e: Edge, along: number, x: number, z: number): number {
     const h = this.terrain.at(x, z), bank = this.terrain.bank(x, z)
     if (bank === null || bank <= h) return h
-    const p = this.pointAt(e, along), own = this.terrain.at(p.x, p.z)
+    const own = this.ownLevel(e, along)
     return Math.abs(bank - own) < Math.abs(h - own) ? bank : h
+  }
+
+  /** Height of the ground in the middle of a normal street */
+  ownLevel(e: Edge, along: number): number {
+    const p = this.pointAt(e, along), h = this.terrain.at(p.x, p.z), bank = this.terrain.bank(p.x, p.z)
+    return bank !== null && bank > h && this.isAbove(e) ? bank : h
+  }
+
+  /**
+   * Whether a street runs above a road that was cut into the ground. Its two ends tell, where the cut is deep.
+   * It holds for the whole street, or a street above would dip into the shallow rim of the cut.
+   */
+  private isAbove(e: Edge): boolean {
+    let above = this.above.get(e)
+    if (above !== undefined) return above
+    let high = 0, low = 0
+    for (let s = 0, n = Math.max(1, Math.ceil(e.len)); s <= n; s++) {
+      const t = s / n, p = this.pointAt(e, t * e.len), h = this.terrain.at(p.x, p.z), bank = this.terrain.bank(p.x, p.z)
+      if (bank === null || bank - h < TWO_LEVELS) continue
+      const ends = this.nodeH[e.a]! * (1 - t) + this.nodeH[e.b]! * t
+      if (Math.abs(bank - ends) < Math.abs(h - ends)) high++
+      else low++
+    }
+    above = high > low
+    this.above.set(e, above)
+    return above
   }
 
   /**

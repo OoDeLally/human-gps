@@ -5,6 +5,7 @@ import { parseLocations } from '../src/debug/locations.ts'
 import { Drive, wrapAngle } from '../src/core/drive.ts'
 import { FLAG, type PackedEdge } from '../src/core/format.ts'
 import { across, measureKerbs, type Shape } from '../scripts/measure-kerbs.ts'
+import { closeUnderpasses } from '../scripts/underpasses.ts'
 import { parkingOf, roadSides } from '../scripts/road-sides.ts'
 import { Graph, type Edge, halfWidth, laneEdge, laneLines } from '../src/core/graph.ts'
 import { noEntries } from '../src/core/no-entry.ts'
@@ -361,6 +362,20 @@ describe('measured kerbs', () => {
       expect(g.kerb(e, g.project(e, x, 2), x, 2), `south at ${x}`).toBeCloseTo(5, 0)
       expect(g.kerb(e, g.project(e, x, -2), x, -2), `north at ${x}`).toBeCloseTo(4, 0)
     }
+  })
+
+  it('ends an underpass at its mouths, unless a street above has nothing else', () => {
+    // A tunnel going east from 0 to 60 m, drawn as one surface with the roads on both sides. A street crosses above, and is 8 m wide.
+    const under = { names: ['Under', 'Over'], nodes: [-500, 0, 0, 0, 600, 0, 1100, 0, 300, -500, 300, 500], nodeHeights: [0, 0, 0, 0, 0, 0],
+      edges: [[0, 1, 0, 4, 0, 29, 50], [1, 2, 0, 4, FLAG.tunnel, 29, 50], [2, 3, 0, 4, 0, 29, 50], [4, 5, 1, 4, 0, 29, 50]] as PackedEdge[] }
+    const plain = new Graph(under, flat), below = road(box(-60, -20, 120, 20)), over = road(box(26, -60, 34, 60))
+    const kerb = (shapes: Shape[]) => new Graph(under, flat, measureKerbs(plain, shapes).data).brink(plain.edges[3]!, 50, 1)
+    expect(kerb([below, over])).toBeGreaterThan(6)
+    expect(kerb(closeUnderpasses(plain, [below, over]))).toBeCloseTo(4, 1)
+    const g = new Graph(under, flat, measureKerbs(plain, closeUnderpasses(plain, [below, over])).data)
+    // The road in front of the mouth keeps its kerbs.
+    expect(g.brink(g.edges[0]!, 10, 1)).toBeCloseTo(16, 1)
+    expect(closeUnderpasses(plain, [below])[0]).toBe(below)
   })
 
   it('measures bridges too', () => {

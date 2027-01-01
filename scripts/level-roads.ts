@@ -43,7 +43,7 @@ export function levelRoads(g: Graph, terrain: Terrain, meta: HeightMeta): Map<nu
   const read = (own: number, x: number, z: number) => (onBank(own, x, z) ? terrain.bank(x, z)! : terrain.at(x, z))
 
   const levels = new Map<Edge, Level>()
-  for (const e of g.edges) if (street(e)) levels.set(e, profile(g, e, read, terrain))
+  for (const e of g.edges) if (street(e)) levels.set(e, profile(g, e, read))
   meet(g, levels)
 
   const want = (e: Edge, p: Projected, x: number, z: number): number => {
@@ -120,10 +120,10 @@ export function levelRoads(g: Graph, terrain: Terrain, meta: HeightMeta): Map<nu
 }
 
 /** Height and tilt of a street, every `STEP` metres or so. */
-function profile(g: Graph, e: Edge, read: (own: number, x: number, z: number) => number, terrain: Terrain): Level {
+function profile(g: Graph, e: Edge, read: (own: number, x: number, z: number) => number): Level {
   const n = Math.max(1, Math.ceil(e.len / STEP)), height = new Float64Array(n + 1), tilt = new Float64Array(n + 1)
   for (let i = 0; i <= n; i++) {
-    const s = (i / n) * e.len, p = g.pointAt(e, s), own = terrain.at(p.x, p.z), left = g.brink(e, s, -1), right = g.brink(e, s, 1)
+    const s = (i / n) * e.len, p = g.pointAt(e, s), own = g.ownLevel(e, s), left = g.brink(e, s, -1), right = g.brink(e, s, 1)
     const count = Math.max(2, Math.ceil((left + right) / ACROSS)), at: [number, number][] = []
     for (let j = 0; j <= count; j++) {
       const o = -left + (j / count) * (left + right)

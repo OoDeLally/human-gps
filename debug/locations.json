@@ -75,5 +75,54 @@
     "lon": 14.416112,
     "heading": 65,
     "alt": 196.7
+  },
+  {
+    "name": "charges bridge entrance wtf",
+    "lat": 50.086044,
+    "lon": 14.414342,
+    "heading": 200,
+    "alt": 191.5
+  },
+  {
+    "name": "zavova weird wrongway sign",
+    "lat": 50.074575,
+    "lon": 14.391305,
+    "heading": 72,
+    "alt": 253.7
+  },
+  {
+    "name": "zapova wrong bondary",
+    "lat": 50.07508,
+    "lon": 14.390266,
+    "heading": 275,
+    "alt": 258.8
+  },
+  {
+    "name": "zapova weird wrongway sign again",
+    "lat": 50.075101,
+    "lon": 14.389476,
+    "heading": 274,
+    "alt": 261.5
+  },
+  {
+    "name": "strahov bridge terrain completely fucked up",
+    "lat": 50.078416,
+    "lon": 14.386718,
+    "heading": 123,
+    "alt": 329.6
+  },
+  {
+    "name": "car is too big",
+    "lat": 50.0788,
+    "lon": 14.391398,
+    "heading": 177,
+    "alt": 324.8
+  },
+  {
+    "name": "all lanes should follow rdl and width should be decided by the most probably rpo",
+    "lat": 50.078844,
+    "lon": 14.39184,
+    "heading": 99,
+    "alt": 323.9
   }
 ]

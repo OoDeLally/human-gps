@@ -125,15 +125,15 @@ export class Drive {
     this.x += Math.sin(this.course + drift) * step
     this.z -= Math.cos(this.course + drift) * step
 
-    const near = this.g.reachable(this.edge, this.x, this.z, REACH)
-      .map((e): Hit => ({ e, p: this.g.project(e, this.x, this.z) }))
-      .filter((h) => h.e === this.edge || this.throughMouth(h.e) || this.level(h))
-    const open = near.filter((h) => !this.g.pastMouth(h.e, h.p, this.x, this.z))
-    const hits = open.length ? open : near
+    let hits = this.hits(this.g.reachable(this.edge, this.x, this.z, REACH))
     // Smoothing never moves the edge further in than this, so most of the time it doesn't matter.
     const clear = hits.some((h) => h.p.d <= this.g.reach(h.e, h.p, this.x, this.z) - MOST_IN)
-    if (!clear) this.border.update(this.edge, this.x, this.z)
-    const slack = clear ? 0 : this.border.slack(this.x, this.z)
+    if (!clear) {
+      this.border.update(this.edge, this.x, this.z)
+      // The same roads as the edge, or the car could cross an island to a road that is not in the list.
+      hits = this.hits(this.border.roads)
+    }
+    const slack = clear ? 0 : this.border.slack(this.x, this.z, this.past(hits, this.x, this.z))
     const inside = hits.filter((h) => h.p.d <= this.g.reach(h.e, h.p, this.x, this.z) + slack)
     const hit = inside.length
       ? inside.reduce((a, b) => (this.cost(b) < this.cost(a) ? b : a))
@@ -150,6 +150,14 @@ export class Drive {
     const n = this.trail.length
     if (Math.hypot(this.x - this.trail[n - 2]!, this.z - this.trail[n - 1]!) > 6) this.trail.push(this.x, this.z)
     return this.police(inside, moved)
+  }
+
+  /** The roads from a list that the car can be on here */
+  private hits(roads: Edge[]): Hit[] {
+    const near = roads.map((e): Hit => ({ e, p: this.g.project(e, this.x, this.z) }))
+      .filter((h) => h.e === this.edge || this.throughMouth(h.e) || this.level(h))
+    const open = near.filter((h) => !this.g.pastMouth(h.e, h.p, this.x, this.z))
+    return open.length ? open : near
   }
 
   /** In or out of a tunnel. The ground beside a mouth can be metres higher, but this is still the way on. */
@@ -222,13 +230,22 @@ export class Drive {
       + (this.isLegal(h) ? 0 : 0.6) - (h.e === this.edge ? 0.2 : 0)
   }
 
+  /** How far a spot is outside of the plain widths of all these roads. Negative on the road. */
+  private past(hits: Hit[], x: number, z: number): number {
+    return Math.min(...hits.map((h) => {
+      const q = this.g.project(h.e, x, z)
+      return q.d - this.g.reach(h.e, q, x, z)
+    }))
+  }
+
   /** Holds the car at the edge of the road. Steering away is up to the driver. */
   private scrape(hits: Hit[], { e, p }: Hit, slack: number, dt: number): void {
     // How far a spot is outside of all roads here
-    const over = (x: number, z: number) => Math.min(...hits.map((h) => {
-      const q = this.g.project(h.e, x, z)
-      return q.d - this.g.reach(h.e, q, x, z)
-    })) - slack
+    const island = this.border.onIsland(this.x, this.z)
+    const over = (x: number, z: number) => {
+      const past = this.past(hits, x, z)
+      return past - (island ? this.border.slack(x, z, past) : slack)
+    }
     // Back at a right angle to the kerb, which can run at any angle to the road. So the car slides along it.
     let nx = (this.x - p.x) / (p.d || 1), nz = (this.z - p.z) / (p.d || 1), x = this.x, z = this.z, out = over(x, z)
     for (let i = 0; i < 4 && out > 0.01; i++) {

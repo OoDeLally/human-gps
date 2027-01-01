@@ -3,7 +3,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import { fromArrayBuffer } from 'geotiff'
 import { cities } from '../src/cities/index.ts'
 import { cityProjection, type Projection } from '../src/core/geo.ts'
-import type { Level, SourceId, SourceLine, Sources } from '../src/debug/source-list.ts'
+import type { SourceId, SourceLine, Sources } from '../src/debug/source-list.ts'
 import type { Surface } from './survey.ts'
 
 /**
@@ -20,8 +20,6 @@ const loaded = new Map<string, Promise<Loaded>>()
 const rasters = new Map<string, Promise<Pixels>>()
 
 const SURVEY: Record<Surface['kind'], SourceId> = { road: 'surveyRoad', parking: 'surveyRoad', island: 'surveyIsland', barrier: 'surveyBarrier', tram: 'surveyTram' }
-const isOn = (v?: string) => !!v && v !== 'no'
-const levelOf = (t: Record<string, string>): Level => (isOn(t.tunnel) && t.tunnel !== 'building_passage' ? -1 : isOn(t.bridge) ? 1 : 0)
 
 async function open(file: string) {
   const b = await readFile(file), image = await (await fromArrayBuffer(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer)).getImage()
@@ -38,29 +36,29 @@ async function load(id: string): Promise<Loaded> {
   const city = cities[id]!, dir = `data/raw/${id}`, proj = cityProjection(city.bbox), lines: Line[] = [], found: Raster[] = []
   const files = await readdir(dir)
   const json = async <T>(f: string) => JSON.parse(await readFile(`${dir}/${f}`, 'utf8')) as T
-  const add = (source: SourceId, level: Level, points: number[]) => {
+  const add = (source: SourceId, points: number[]) => {
     let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity
     for (let i = 0; i < points.length; i += 2) {
       x0 = Math.min(x0, points[i]!); x1 = Math.max(x1, points[i]!)
       z0 = Math.min(z0, points[i + 1]!); z1 = Math.max(z1, points[i + 1]!)
     }
-    lines.push({ source, level, points, box: [x0, z0, x1, z1] })
+    lines.push({ source, points, box: [x0, z0, x1, z1] })
   }
   const shape = (w: OsmWay) => w.geometry!.flatMap((p) => proj.fromLonLat(p.lon, p.lat))
   await Promise.all(files.map(async (f) => {
     if (f === 'roads.json') {
       const { elements } = await json<{ elements: OsmWay[] }>(f), at = new Map(elements.filter((e) => e.type === 'node').map((n) => [n.id, proj.fromLonLat(n.lon!, n.lat!)]))
-      for (const w of elements) if (w.type === 'way') add('osmRoad', levelOf(w.tags!), w.nodes!.flatMap((n) => at.get(n)!))
+      for (const w of elements) if (w.type === 'way') add('osmRoad', w.nodes!.flatMap((n) => at.get(n)!))
     } else if (f === 'trams.json') {
-      for (const w of (await json<{ elements: OsmWay[] }>(f)).elements) add('osmTram', levelOf(w.tags!), shape(w))
+      for (const w of (await json<{ elements: OsmWay[] }>(f)).elements) add('osmTram', shape(w))
     } else if (f === 'pavements.json') {
       for (const w of (await json<{ elements: OsmWay[] }>(f)).elements)
-        add('osmPavement', levelOf(w.tags ?? {}), w.type === 'node' ? proj.fromLonLat(w.lon!, w.lat!) : shape(w))
+        add('osmPavement', w.type === 'node' ? proj.fromLonLat(w.lon!, w.lat!) : shape(w))
     } else if (/^(survey|barriers|trams)-\d+\.json$/.test(f)) {
       for (const s of await json<Surface[]>(f)) for (const ring of s.rings) {
         const points: number[] = []
         for (let i = 0; i < ring.length; i += 2) points.push(...proj.fromLonLat(ring[i]!, ring[i + 1]!))
-        add(SURVEY[s.kind], Math.sign(s.level) as Level, points)
+        add(SURVEY[s.kind], points)
       }
     } else if (/^(dem|(mouth|surface)-.*)\.tif$/.test(f)) {
       // Only the position. The pixels are read once somebody gets there.
@@ -96,5 +94,5 @@ export async function sourcesAround(id: string, x: number, z: number, r: number)
         if (v > -100 && v < 5000) out.push(dm(ox + i * dx), dm(oz + j * dz), dm(v))
       }
   }))
-  return { lines: lines.filter((l) => hit(l.box)).map(({ source, level, points: p }) => ({ source, level, points: p.map((v) => Math.round(v * 100) / 100) })), points }
+  return { lines: lines.filter((l) => hit(l.box)).map(({ source, points: p }) => ({ source, points: p.map((v) => Math.round(v * 100) / 100) })), points }
 }

@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { laneEdge, laneLines, type Edge, type Graph } from '../core/graph.ts'
-import { CAR_HALF } from '../core/outline.ts'
+import { CAR_HALF, LEVEL } from '../core/outline.ts'
 import type { RoadColors } from './road-colors.ts'
 import { belowMaterial, groundBelow } from './below.ts'
 import { halo, hole } from './halo.ts'
@@ -382,7 +382,7 @@ export class Structures {
     const over = this.g.near(x, z, 15).filter((o) => {
       if (o === e) return false
       const p = this.g.project(o, x, z)
-      return !this.g.pastMouth(o, p, x, z) && p.d < this.g.kerb(o, p, x, z) - OPEN && Math.abs(this.g.heightOn(o, p.along, p.x, p.z) - y) < 5
+      return !this.g.pastMouth(o, p, x, z) && p.d < this.g.kerb(o, p, x, z) - OPEN && Math.abs(this.g.heightOn(o, p.along, p.x, p.z) - y) < LEVEL
     })
     if (!over.length) return []
     const linked = new Set(this.g.reachable(e, x, z, REACH))

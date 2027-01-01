@@ -4,7 +4,7 @@ import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js'
 import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js'
 import type { Graph } from '../core/graph.ts'
 import { el } from '../ui/dom.ts'
-import { GROUPS, SOURCES, type Level, type SourceId, type Sources } from './source-list.ts'
+import { GROUPS, SOURCES, type SourceId, type Sources } from './source-list.ts'
 import './sources.css'
 
 const HIDDEN_KEY = 'debug-sources-hidden'
@@ -14,35 +14,19 @@ const RADIUS = 130
 const MOVED = 35
 /** After a failed request */
 const RETRY_MS = 3000
-/** Long lines get a point at least this often, so they follow the ground */
-const STEP = 4
 const LINE_PX = 3
 const POINT_PX = 4
 const IDS = Object.keys(SOURCES) as SourceId[]
+/** These come without heights, so they are drawn flat, at the height of the car */
+const FLAT = IDS.filter((id) => SOURCES[id].group === 'osm' || SOURCES[id].group === 'survey')
 
 export interface SourcesHost {
   city: string
   graph: Graph
   /** Heights on screen are exaggerated by this much */
   lift: number
-  car(): { x: number; z: number }
+  car(): { x: number; y: number; z: number }
   scene: THREE.Group
-}
-
-/**
- * Height for a flat source. It lies on the road of its own level, so the
- * lines of a bridge and of the street below it stay apart.
- */
-export function heightFor(g: Graph, x: number, z: number, level: Level): number {
-  let best = Infinity, h: number | null = null
-  for (const e of g.near(x, z, 12)) {
-    if (level !== (e.tunnel ? -1 : e.bridge && !e.raised ? 1 : 0)) continue
-    const p = g.project(e, x, z), past = p.d - g.brink(e, p.along, p.side)
-    if (past > 2 || past >= best) continue
-    best = past
-    h = g.heightOn(e, p.along, x, z)
-  }
-  return h ?? g.terrain.bank(x, z) ?? g.terrain.at(x, z)
 }
 
 /** Draws every source in its own colour, on top of everything, with a legend to pick from. */
@@ -80,14 +64,14 @@ export function installSources(host: SourcesHost): (on: boolean) => void {
   const rows = Object.entries(GROUPS).map(([group, title]) => {
     const ids = IDS.filter((id) => SOURCES[id].group === group)
     const list = ids.map((id) => {
-      const { label, css } = SOURCES[id]
+      const { id: short, label, css } = SOURCES[id]
       groups.get(id)!.visible = !hidden.has(id)
       // Without blur, Space would switch it again instead of braking.
       const box = el('input', { type: 'checkbox', checked: !hidden.has(id), onchange: () => { set([id], box.checked); sync(); box.blur() } })
       boxes.set(id, box)
       const swatch = el('i')
       swatch.style.background = css
-      return el('label', {}, box, swatch, el('span', { textContent: label }), counts.get(id)!)
+      return el('label', {}, box, swatch, el('code', { textContent: short }), el('span', { textContent: label }), counts.get(id)!)
     })
     return el('div', { role: 'group', ariaLabel: title }, allOf(ids, title, 'all'), ...list)
   })
@@ -104,18 +88,16 @@ export function installSources(host: SourcesHost): (on: boolean) => void {
     const segments = new Map<SourceId, number[]>(), dots = new Map<SourceId, number[]>()
     const list = (m: Map<SourceId, number[]>, id: SourceId) => { if (!m.has(id)) m.set(id, []); return m.get(id)! }
     const near = (px: number, pz: number) => Math.abs(px - x) < RADIUS && Math.abs(pz - z) < RADIUS
-    for (const { source, level, points: p } of data.lines) {
-      const y = (px: number, pz: number) => heightFor(g, px, pz, level) * lift
-      if (p.length === 2) { if (near(p[0]!, p[1]!)) list(dots, source).push(p[0]!, y(p[0]!, p[1]!), p[1]!); continue }
+    for (const { source, points: p } of data.lines) {
+      if (p.length === 2) { if (near(p[0]!, p[1]!)) list(dots, source).push(p[0]!, 0, p[1]!); continue }
       for (let i = 0; i + 3 < p.length; i += 2) {
-        const ax = p[i]!, az = p[i + 1]!, vx = p[i + 2]! - ax, vz = p[i + 3]! - az, n = Math.max(1, Math.ceil(Math.hypot(vx, vz) / STEP))
-        for (let k = 0; k < n; k++) {
-          const x0 = ax + (vx * k) / n, z0 = az + (vz * k) / n, x1 = ax + (vx * (k + 1)) / n, z1 = az + (vz * (k + 1)) / n
-          if (near(x0, z0)) list(segments, source).push(x0, y(x0, z0), z0, x1, y(x1, z1), z1)
-        }
+        const ax = p[i]!, az = p[i + 1]!, bx = p[i + 2]!, bz = p[i + 3]!
+        // Long lines can pass by with both ends far away.
+        const t = Math.min(1, Math.max(0, ((x - ax) * (bx - ax) + (z - az) * (bz - az)) / ((bx - ax) ** 2 + (bz - az) ** 2 || 1)))
+        if (near(ax + (bx - ax) * t, az + (bz - az) * t)) list(segments, source).push(ax, 0, az, bx, 0, bz)
       }
       // The corners are the real data points, the line between them is not.
-      if (source === 'osmRoad') for (let i = 0; i < p.length; i += 2) if (near(p[i]!, p[i + 1]!)) list(dots, source).push(p[i]!, y(p[i]!, p[i + 1]!), p[i + 1]!)
+      if (source === 'osmRoad') for (let i = 0; i < p.length; i += 2) if (near(p[i]!, p[i + 1]!)) list(dots, source).push(p[i]!, 0, p[i + 1]!)
     }
     for (const id of IDS) for (let p = data.points[id] ?? [], i = 0; i < p.length; i += 3) list(dots, id).push(p[i]!, p[i + 2]! * lift, p[i + 1]!)
     for (const e of g.near(x, z, RADIUS)) for (const side of [-1, 1]) {
@@ -173,7 +155,8 @@ export function installSources(host: SourcesHost): (on: boolean) => void {
   function follow(): void {
     if (!on) return
     requestAnimationFrame(follow)
-    const { x, z } = host.car()
+    const { x, y, z } = host.car()
+    for (const id of FLAT) groups.get(id)!.position.y = y * lift
     if (!busy && performance.now() > retryAt && (!at || Math.hypot(x - at.x, z - at.z) > MOVED)) void refresh(x, z)
   }
 

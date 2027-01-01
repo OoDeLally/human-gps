@@ -33,7 +33,9 @@ const APPROACH = 40
 /** Steepest climb towards a mouth that is still believed */
 const STEEPEST = 0.04
 /** The cut goes this far into the tunnel, so the nose of the car never touches the slope above */
-const INTO = 5
+const INTO = 6
+/** Between the kerbs, and this far past them, the ground never stays above the road. Points of the grid are 2 m apart, and the ground between them is mixed. */
+const CLEAR = 2.9
 /** Ground above an underpass is at least this far above its road. Lower spots are pits, where the scan fell through to the road. */
 const ROOF = 3.2
 /** The sides of a pit go up to about here */
@@ -63,6 +65,11 @@ export function tunnelMouths(g: Graph): Mouth[] {
     const roads = all.filter((e) => !e.tunnel && !e.bridge)
     return roads.length && all.some((e) => e.tunnel) ? [{ node, x: g.nodeX[node]!, z: g.nodeZ[node]!, roads }] : []
   })
+}
+
+/** Nodes of the roads that lead into tunnels. The ground there is cut down to them. */
+export function approachNodes(g: Graph, mouths: Mouth[]): Set<number> {
+  return new Set(mouths.flatMap((m) => [m.node, ...[...approach(g, g.terrain, m).keys()].flatMap((e) => [e.a, e.b])]))
 }
 
 /** Grid cells [column, row] around the mouths. */
@@ -211,31 +218,37 @@ export function sharpenMouths(g: Graph, grid: Int16Array, mouths: Mouth[], sharp
   for (const [n, m] of mouths.entries()) {
     const levels = approaches[n]!
     const into = m.roads.map((e) => { const p = g.pointAt(e, e.a === m.node ? 0 : e.len), s = e.a === m.node ? 1 : -1; return [p.tx * s, p.tz * s] as const })
+    // The map starts a tunnel a few metres before its portal. Up to there the road is as wide as the tunnel.
+    const tunnels = g.byNode[m.node]!.map((id) => g.edges[id]!).filter((e) => e.tunnel), at = Math.min(...m.roads.map((e) => levels.get(e)!(e.a === m.node ? 0 : e.len)))
+    const lines: [Edge, (along: number) => number][] = [...levels, ...tunnels.map((e): [Edge, () => number] => [e, () => at])]
     const others = g.near(m.x, m.z, APPROACH + 20).filter((e) => !e.tunnel && !e.bridge && !levels.has(e))
     for (const [k, old] of heights) {
       const { x, z } = place(k)
       if (Math.hypot(x - m.x, z - m.z) > APPROACH + 15) continue
       if (into.every(([ox, oz]) => (x - m.x) * ox + (z - m.z) * oz < -INTO)) continue
       // The closest road decides, so a low one does not spill into its neighbour.
-      let level = Infinity, closest = Infinity
+      let level = Infinity, closest = Infinity, past = Infinity
       const away = Math.hypot(x - m.x, z - m.z)
       const margin = MARGIN + (NARROW - MARGIN) * Math.min(1, Math.max(0, (away - WIDE_TO) / (NARROW_FROM - WIDE_TO)))
-      for (const [e, line] of levels) {
+      for (const [e, line] of lines) {
         const p = g.project(e, x, z)
+        // Not beside the tunnel in front of its mouth, where its end is round.
+        if (e.tunnel && (p.along < 0.01 || p.along > e.len - 0.01)) continue
         // A little wider than the car can get, so the slope starts behind the wall.
         if (p.d >= closest || p.d > g.room(e, p.along, p.side) + CAR_HALF + margin) continue
         const l = line(p.along)
         if (l === Infinity) continue
         closest = p.d
         level = l
+        past = p.d - g.room(e, p.along, p.side) - CAR_HALF
         // Only beside the road. The road itself keeps its level up to the end.
-        const beside = Math.min(1, Math.max(0, p.d - g.room(e, p.along, p.side) - CAR_HALF)), late = Math.min(1, Math.max(0, (away - APPROACH + RUN_OUT) / RUN_OUT))
+        const beside = Math.min(1, Math.max(0, past)), late = Math.min(1, Math.max(0, (away - APPROACH + RUN_OUT) / RUN_OUT))
         if (old > l) level += (old - l) * beside * late
       }
       if (level >= old) continue
       // Do not dig into another road that runs above. The middle of our own road
       // still goes through, because some mouths are mapped right under that road.
-      const above = closest > 2.2 && others.some((o) => {
+      const above = closest > 2.2 && past > CLEAR && others.some((o) => {
         const p = g.project(o, x, z)
         return p.d < o.half + 0.3 && levelOf(o, p.along, p.x, p.z) > level + 2
       })

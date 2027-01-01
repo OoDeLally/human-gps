@@ -178,7 +178,9 @@ export class Entrances {
       // The edge of the bank can run right along this wall, a little further out. Then it goes up to that edge.
       const out = Math.sign(o) * k, near = [0, 0.5, 1].map((d) => this.banks.at(px - p.tz * out * d, pz + p.tx * out * d))
       const b = near.find((v) => v && v.rise >= HANGS_AT) ?? near[0]
-      if (b ? b.rise < HANGS_AT : s < edge) return 0.5
+      // Deep inside, the hill is closed again and no bank hangs there either. But that needs a wall.
+      const buried = g.terrain.at(px, pz) > floor(s) + MIN_WALL
+      if (!buried && (b ? b.rise < HANGS_AT : s < edge)) return 0.5
       // Never through the ground above, not even on a steep slope
       const above = Math.min(...[[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]].flatMap(([a, c]) => {
         const v = this.banks.at(px + a!, pz + c!)

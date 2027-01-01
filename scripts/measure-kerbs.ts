@@ -45,7 +45,7 @@ export interface Shape {
   level: number
   /** x,z pairs, outline first, then holes. Just one line for a barrier. */
   rings: Float64Array[]
-  /** Which part of tram tracks is open to cars */
+  /** Which part counts: tram tracks that are open to cars, or an underpass up to its mouth */
   open?: (x: number, z: number) => boolean
 }
 
@@ -88,14 +88,14 @@ export class Ground {
   addWalls(shapes: Shape[], others: Ground[]): void {
     // Lines between two pieces of road are no kerbs. Only keep those with road on one side.
     // Barriers count anyway, they usually stand in the middle of one.
-    for (const { kind, rings } of shapes) for (const r of rings) for (let i = 0; i + 3 < r.length; i += 2) {
+    for (const { kind, rings, open } of shapes) for (const r of rings) for (let i = 0; i + 3 < r.length; i += 2) {
       const ax = r[i]!, az = r[i + 1]!, bx = r[i + 2]!, bz = r[i + 3]!, l = Math.hypot(bx - ax, bz - az)
       if (l < 0.01) continue
       const n = Math.max(1, Math.ceil(l / 4)), nx = (-(bz - az) / l) * 0.12, nz = ((bx - ax) / l) * 0.12
       for (let k = 0; k < n; k++) {
         const t0 = k / n, t1 = (k + 1) / n, mx = ax + ((bx - ax) * (t0 + t1)) / 2, mz = az + ((bz - az) * (t0 + t1)) / 2
-        // Tracks that are closed to cars have no edge of their own.
-        if ((kind === 'tram' || kind === 'limit') && !this.has(mx + nx, mz + nz) && !this.has(mx - nx, mz - nz)) continue
+        // Parts that are closed have no edge of their own.
+        if ((open || kind === 'limit') && !this.has(mx + nx, mz + nz) && !this.has(mx - nx, mz - nz)) continue
         if (kind !== 'barrier' && this.has(mx + nx, mz + nz) && this.has(mx - nx, mz - nz)) continue
         const wall = [ax + (bx - ax) * t0, az + (bz - az) * t0, ax + (bx - ax) * t1, az + (bz - az) * t1]
         // Where another level starts just as this one ends, the road goes on. A road that passes below is on both sides.

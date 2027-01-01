@@ -335,9 +335,9 @@ export class TileGround {
             bool between = side > -size.x && side < size.y;
             if (size.z > 0.0) { if (between && groundPos.y < size.z) discard; }
             ${bank ? '' : `
-            // A little wider, because the edge of the bank is smoother than the slope below it.
-            else if (between && covered.y > -4.5 && over < 7.0) discard;
-            else if (covered.y > 0.1 && side > -size.x - 3.0 && side < size.y + 3.0) discard;`}
+            // Beside the lanes the slope stays. It closes the gap between the wall in the open and the one in the tunnel.
+            // Where the bank lies right on the ground it stays as well, because their edges do not match exactly.
+            else if (side > -size.x - 0.3 && side < size.y + 0.3 && covered.y > -4.5 && covered.x > 0.0 && over < 7.0) discard;`}
           }
           ${bank ? `
           ${halo('groundPos', 'diffuseColor.a')}` : `

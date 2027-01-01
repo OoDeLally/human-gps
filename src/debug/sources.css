@@ -8,6 +8,7 @@
 .debug-sources .every { border-bottom: 1px solid #55595d; padding-bottom: 8px; }
 .debug-sources input { flex: none; width: 16px; height: 16px; margin: 0; }
 .debug-sources i { flex: none; width: 14px; height: 14px; border-radius: 3px; }
+.debug-sources code { flex: none; width: 3ch; font: 700 13px ui-monospace, monospace; }
 .debug-sources span { flex: 1; }
 .debug-sources small { font-size: 13px; font-weight: 400; color: #b9bdc1; }
 .debug-sources p:empty { display: none; }
