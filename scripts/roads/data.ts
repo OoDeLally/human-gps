@@ -132,5 +132,11 @@ const walls = (lv: (l: number) => boolean) => new Walls([...fixed, ...middleBarr
 const w0 = walls((l) => l === 0), w1 = walls((l) => l > 0)
 export const kerb0: Has = { has: (x, z) => f0.has(x, z), walls: w0 }, kerb1: Has = { has: (x, z) => f1.has(x, z), walls: w1 }
 export const free0: Has = { walls: w0, has: (x, z) => f0.has(x, z) && !pka.has(x, z) }
+/** Whether an island stays in the road as an obstacle. Larger and longer ones are edges of the road. */
+export const isSmallIsland = (r: ArrayLike<number>, least = 3): boolean => {
+  let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity
+  for (let i = 0; i < r.length; i += 2) { x0 = Math.min(x0, r[i]!); x1 = Math.max(x1, r[i]!); z0 = Math.min(z0, r[i + 1]!); z1 = Math.max(z1, r[i + 1]!) }
+  return areaOf(r) < SMALL && areaOf(r) > least && widthOf(r) >= THIN && Math.hypot(x1 - x0, z1 - z0) <= LONG && !long.has(nameOf(r))
+}
 /** Islands that stay in the road, and stop the car */
-export const islands = shapes.filter((s) => s.level === 0).flatMap((s) => (s.kind === 'island' ? [s.rings[0]!] : s.kind === 'road' ? s.rings.slice(1) : [])).filter((r) => areaOf(r) < SMALL && areaOf(r) > 3 && widthOf(r) >= THIN && !long.has(nameOf(r)))
+export const islands = shapes.filter((s) => s.level === 0).flatMap((s) => (s.kind === 'island' ? [s.rings[0]!] : s.kind === 'road' ? s.rings.slice(1) : [])).filter((r) => isSmallIsland(r))

@@ -16,7 +16,7 @@ export function whittaker(y: number[], w: number[], lam: number): number[] {
   for (let i = n - 1; i >= 0; i--) b[i] = (b[i]! - (i + 1 < n ? L1[i]! * b[i + 1]! : 0) - (i + 2 < n ? L2[i]! * b[i + 2]! : 0)) / L0[i]!
   return [...b]
 }
-export interface Stripe { x: number[]; z: number[]; nx: number[]; nz: number[]; l: number[]; r: number[]; rawL: number[]; rawR: number[]; near: boolean[]; known: boolean[]; bayL: boolean[]; bayR: boolean[]; kL: number[]; kR: number[]; eid: number[]; al: number[]; openL: number[]; openR: number[] }
+export interface Stripe { x: number[]; z: number[]; nx: number[]; nz: number[]; l: number[]; r: number[]; rawL: number[]; rawR: number[]; near: boolean[]; known: boolean[]; bayL: boolean[]; bayR: boolean[]; kL: number[]; kR: number[]; eid: number[]; al: number[]; openL: number[]; openR: number[]; /** Where the survey says nothing about the edge of this road: it is missing, or opens up right beside such a gap */ wideL: boolean[]; wideR: boolean[] }
 const LANE = 3.0
 /** Narrowest road in metres: normally, and where the kerbs themselves are closer than that */
 const MIN_ROAD = 4, MIN_TIGHT = 3.5
@@ -26,6 +26,10 @@ const TAPER = 25
 const END = 10
 /** The width has to stay the same over this distance before the survey stops, in metres */
 const STEADY = 20
+/** A surface that goes on this much further than the road is a car park or a square, in metres */
+const WIDE = 3
+/** That far from where the survey stops, the road still keeps its width in one of those, in metres */
+const ALONG = 40
 /** How far before a tunnel the survey can end on one side already, in metres */
 const SLANT = 5
 /** Shorter gaps in the survey are bridged by the line of the kerb before and after, in metres */
@@ -173,6 +177,15 @@ export function stripe(st: Link[]): Stripe {
     for (let q = i; q < j; q++) { kL[q] = rawL[q]!; kR[q] = rawR[q]!; known[q] = false }
     i = j
   }
+  // Where the survey opens up into a car park or a junction right beside a gap, the road keeps its width too, up to the junction.
+  const kept = [...gap], wideL = [...gap], wideR = [...gap]
+  for (let i = 0; i < n; i++) for (const way of [-1, 1]) {
+    if (gap[i] || !gap[i - way]) continue
+    for (const [k, raw, wide] of [[kL, rawL, wideL], [kR, rawR, wideR]] as const) {
+      const own = raw[i - way]!
+      for (let q = i, d = 0; d < ALONG && q >= 0 && q < n && !gap[q] && raw[q]! > own + WIDE; q += way, d++) { k[q] = raw[q] = own; kept[q] = wide[q] = true }
+    }
+  }
   /** The open surface to both sides without the seams, also past the middle between two bridges */
   const wholeL = [...rawL], wholeR = [...rawR]
   if (br.some(Boolean)) for (const [k, whole] of [[kL, wholeL], [kR, wholeR]] as const) {
@@ -203,7 +216,7 @@ export function stripe(st: Link[]): Stripe {
     // Nobody parks where the pavement sticks out, so the line of the cars goes straight on there.
     for (const { raw, k, usual, room } of sides) if (room) for (const i of at) raw[i] = Math.max(0, Math.min(raw[i]!, Math.max(k[i]!, usual) - room))
   }
-  const open = known.map((k, i) => k && !near[i])
+  const open = known.map((k, i) => (k && !near[i]) || kept[i]!)
   const least = lanes.map((v) => Math.max(1.5, v * LANE / 2 - 1)), widest = lanes.map(() => 16)
   // One line along the parking and one along the kerb, and the road goes from one to the other
   const both = (raw: number[], k: number[]) => {
@@ -320,5 +333,5 @@ export function stripe(st: Link[]): Stripe {
     }
     i = j
   }
-  return { x: sx, z: sz, nx, nz, l: L.f, r: Rr.f, rawL, rawR, near, known, bayL: L.bay, bayR: Rr.bay, kL, kR, eid, al, openL, openR }
+  return { x: sx, z: sz, nx, nz, l: L.f, r: Rr.f, rawL, rawR, near, known, bayL: L.bay, bayR: Rr.bay, kL, kR, eid, al, openL, openR, wideL, wideR }
 }

@@ -116,19 +116,37 @@ export class Border {
   }
 }
 
+/** The cosine of the smallest turn that gets rounded, about 15 degrees */
+const BENT = 0.966
 /** The edge from the shapes of the roads. They are smooth already, so it only gets even points and heights. */
 function shapeLines(g: Graph, roads: Edge[], x: number, z: number): Line[] {
   const { segments, outward } = shapeOutline(g, g.shape!, roads, x, z, REACH)
   // Closed lines this short are gaps between two shapes, and no islands.
   return chains(segments, outward).filter(({ rows, closed }) => !closed || rows.length > 6).map(({ rows, closed }) => {
-    const even = resample(rows, closed), height = level(even.map((p) => p[1]!), closed)
+    const flat = resample(rows, closed), height0 = level(flat.map((p) => p[1]!), closed)
+    const even = round(flat.map((p, i) => [p[0]!, height0[i]!, ...p.slice(2)]), closed)
     return {
       closed, thin: false, moved: even.map(() => 0),
-      points: even.map((p, i): [number, number, number] => [p[0]!, height[i]!, p[2]!]),
+      points: even.map((p): [number, number, number] => [p[0]!, p[1]!, p[2]!]),
       outward: even.map((p): [number, number] => { const l = Math.hypot(p[3]!, p[4]!) || 1; return [p[3]! / l, p[4]! / l] }),
       from: even.map((p): [number, number] => [p[0]!, p[2]!]),
     }
   })
+}
+
+/** The edge is never sharp: cuts every corner off, and then the smaller ones that leaves. Straight parts keep their points. */
+function round(rows: number[][], closed: boolean): number[][] {
+  for (let pass = 0; pass < 3; pass++) {
+    const n = rows.length, out: number[][] = []
+    rows.forEach((p, i) => {
+      const a = rows[closed ? (i - 1 + n) % n : i - 1], b = rows[closed ? (i + 1) % n : i + 1]
+      const ux = a ? p[0]! - a[0]! : 0, uz = a ? p[2]! - a[2]! : 0, vx = b ? b[0]! - p[0]! : 0, vz = b ? b[2]! - p[2]! : 0
+      if (!a || !b || ux * vx + uz * vz > BENT * Math.hypot(ux, uz) * Math.hypot(vx, vz)) out.push(p)
+      else out.push(p.map((v, c) => v + (a[c]! - v) * 0.3), p.map((v, c) => v + (b[c]! - v) * 0.3))
+    })
+    rows = out
+  }
+  return rows
 }
 
 /** More than any road is wide, so nothing stops the car */

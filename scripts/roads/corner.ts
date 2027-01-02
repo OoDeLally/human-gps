@@ -12,10 +12,16 @@ const slack = (t: number) => SLACK - (SLACK + INSIDE) * Math.min(1, Math.min(t, 
 const PAST = 1.5
 /** Without a survey there is no kerb to follow. Corners there start this far from where the two sides meet, in metres. */
 const PLAIN = 4
+/** A simple corner starts this far from where the two sides meet: the first one that stays on the road, or else the last one. In metres. */
+const SIMPLE = [7, 6, 5, 4, 3, 5]
+/** Around the round kerbs of a junction, in metres along a road. If most of the edge is missing here, there is none to follow. */
+const BEYOND = [5, 25]
+/** A tip is rounded with the first radius that stays on the road, or else the last one. It starts at most this far from the tip, and wider angles than this (in radians) are left alone. In metres. */
+const TIP = [3, 2.5, 2, 1.5, 1], LONGEST = 5, BLUNT = 2.6
 /** The corner overlaps the road by this much, so no sliver stays open between them */
 const OVERLAP = 0.3
 /** Both sides of a road on its way out of a junction. The inner ones lie a bit further in. */
-interface Arm { a: number; t: Stripe; lo: P[]; hi: P[]; loIn: P[]; hiIn: P[] }
+interface Arm { id: number; a: number; t: Stripe; lo: P[]; hi: P[]; loIn: P[]; hiIn: P[]; /** Whether the survey shows no edge along this side */ loWide: boolean; hiWide: boolean }
 const inward = (l: P[], k: number): P => { const a = l[Math.min(l.length - 1, k + 1)]!, b = l[Math.max(0, k - 1)]!, d = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1; return [(b[0] - a[0]) / d, (b[1] - a[1]) / d] }
 /** A cubic curve: start, two handles, end */
 export type Curve = [P, P, P, P]
@@ -31,17 +37,63 @@ const bezier = (a: P, c: P, b: P): P[] => Array.from({ length: BITS + 1 }, (_, i
 export function armsOf(ix: Index, n: number): Arm[] {
   const arms: Arm[] = []
   for (const id of g.byNode[n]!) { const r = ix.get(id); if (!r) continue
-    const [t, ks] = r, e = g.edges[id]!, far = (k: number) => (e.a === n ? t.al[k]! : e.len - t.al[k]!), s = [...ks].sort((a, b) => far(a) - far(b)), way = s.at(-1)! >= s[0]! ? 1 : -1, lo: P[] = [], hi: P[] = [], loIn: P[] = [], hiIn: P[] = []
+    const [t, ks] = r, e = g.edges[id]!, far = (k: number) => (e.a === n ? t.al[k]! : e.len - t.al[k]!), s = [...ks].sort((a, b) => far(a) - far(b)), way = s.at(-1)! >= s[0]! ? 1 : -1, lo: P[] = [], hi: P[] = [], loIn: P[] = [], hiIn: P[] = [], wl: boolean[] = [], wr: boolean[] = []
     const spot = (k: number, o: number): P => [t.x[k]! + t.nx[k]! * o, t.z[k]! + t.nz[k]! * o]
     for (let d = 0, k = s[0]!; d <= FAR && k >= 0 && k < t.x.length; d++, k += way) {
+      if (d >= BEYOND[0]! && d <= BEYOND[1]!) { wl.push(t.wideL[k]!); wr.push(t.wideR[k]!) }
       const a = t.r[k]!, b = t.l[k]!;(way > 0 ? hi : lo).push(spot(k, a)); (way > 0 ? lo : hi).push(spot(k, -b))
       ;(way > 0 ? hiIn : loIn).push(spot(k, Math.max(0, a - OVERLAP))); (way > 0 ? loIn : hiIn).push(spot(k, -Math.max(0, b - OVERLAP)))
     }
     if (lo.length < 5) continue
+    const mostly = (v: boolean[]) => v.filter(Boolean).length > v.length / 2, [loWide, hiWide] = way > 0 ? [mostly(wl), mostly(wr)] : [mostly(wr), mostly(wl)]
     const q = Math.min(8, lo.length - 1), mx = (lo[q]![0] + hi[q]![0]) / 2 - g.nodeX[n]!, mz = (lo[q]![1] + hi[q]![1]) / 2 - g.nodeZ[n]!
-    arms.push({ a: Math.atan2(mz, mx), t, lo, hi, loIn, hiIn }) }
+    arms.push({ id, a: Math.atan2(mz, mx), t, lo, hi, loIn, hiIn, loWide, hiWide }) }
   return arms.sort((p, q) => p.a - q.a)
 }
+/** The junction at the other end of a street, past the spots where its line is only cut in two */
+function beyond(n: number, id: number): number | null {
+  let e = g.edges[id]!, at = n, len = 0
+  for (;;) {
+    at = e.a === at ? e.b : e.a; len += e.len
+    const ids = g.byNode[at]!
+    if (len > 2 * FAR || at === n || ids.length < 2) return null
+    if (ids.length > 2) return at
+    e = g.edges[ids[0] === e.id ? ids[1]! : ids[0]!]!
+  }
+}
+/** All roads at those junctions */
+export const beyondIds = (n: number): number[] => g.byNode[n]!.flatMap((id) => { const m = beyond(n, id); return m === null || m < n ? [] : g.byNode[m]! })
+/** Corners at the two ends of a short street can cross, which leaves a sharp tip between them. Gives the curves that round those tips, with the widest radius that stays on the road. */
+export function tips(ix: Index, n: number): Corner[] {
+  const out: Corner[] = [], own = corners(ix, n).curves, free: Has = { has: (x, z) => free0.has(x, z) || kerb1.has(x, z) }
+  for (const m of new Set(g.byNode[n]!.map((id) => beyond(n, id)))) {
+    if (m === null || m < n) continue
+    for (const c of own) for (const o of corners(ix, m).curves) {
+      const a = drawn(c.curve), b = drawn(o.curve), at = crossing(a, b)
+      if (!at) continue
+      const [i, j] = at, x = meet(a[i]!, a[i + 1]!, b[j]!, b[j + 1]!), ringA = around(n, c), ringB = around(m, o)
+      /** The part of a curve that stays an edge: away from the crossing, and off the other corner */
+      const rest = (l: P[], k: number, ring: P[]): P[] => { const on = [x, ...l.slice(k + 1)], back = [x, ...l.slice(0, k + 1).reverse()], out = (w: P[]) => w.length > 1 && !within(ring, walk(w, 0.5)); return out(on) && !out(back) ? on : out(back) && !out(on) ? back : [] }
+      const u = rest(a, i, ringB), v = rest(b, j, ringA)
+      if (!u.length || !v.length) continue
+      const p = walk(u, 1), q = walk(v, 1), open = Math.acos(Math.max(-1, Math.min(1, ((p[0] - x[0]) * (q[0] - x[0]) + (p[1] - x[1]) * (q[1] - x[1])) / (Math.hypot(p[0] - x[0], p[1] - x[1]) * Math.hypot(q[0] - x[0], q[1] - x[1]) || 1))))
+      if (open > BLUNT) continue
+      for (const r of TIP) {
+        const t = Math.min(LONGEST, r / Math.tan(open / 2)), s = walk(u, t), e = walk(v, t), curve: Curve = [s, mix(s, x, 2 / 3), mix(e, x, 2 / 3), e], mid = at3(curve, 0.5)
+        if (r !== TIP.at(-1) && !free.has(...mid)) continue
+        // A bit into the road around, so no sliver stays open
+        const k = OVERLAP / (Math.hypot(mid[0] - x[0], mid[1] - x[1]) || 1), sx = (x[0] - mid[0]) * k, sz = (x[1] - mid[1]) * k, deep = (f: P[]): P[] => [0, t / 2, t].map((w) => { const h = walk(f, w); return [h[0] + sx, h[1] + sz] })
+        out.push({ curve, from: deep(u), to: deep(v) })
+        break
+      }
+    }
+  }
+  return out
+}
+const meet = (a: P, b: P, c: P, d: P): P => { const ux = b[0] - a[0], uz = b[1] - a[1], vx = d[0] - c[0], vz = d[1] - c[1], t = ((c[0] - a[0]) * vz - (c[1] - a[1]) * vx) / (ux * vz - uz * vx || 1); return [a[0] + ux * t, a[1] + uz * t] }
+/** The spot this far along a line, or its end */
+const walk = (l: P[], far: number): P => { for (let i = 1; i < l.length; i++) { const a = l[i - 1]!, b = l[i]!, d = Math.hypot(b[0] - a[0], b[1] - a[1]); if (d >= far) return mix(a, b, far / (d || 1)); far -= d } return l.at(-1)! }
+const within = (r: P[], [x, z]: P) => { let odd = false; r.forEach(([ax, az], i) => { const [bx, bz] = r[(i + 1) % r.length]!; if (az > z !== bz > z && x < ax + ((z - az) / (bz - az)) * (bx - ax)) odd = !odd }); return odd }
 /** The widest curve that touches both road sides at a tangent and stays on the free surface. Null where the road just goes straight on. */
 export function plainCorner(u: Arm, v: Arm, free: Has, cx: number, cz: number): Found | null | 'none' {
   let da = v.a - u.a; if (da <= 0) da += 2 * Math.PI
@@ -145,6 +197,18 @@ export function corner(u: Arm, v: Arm, free: Has, cx: number, cz: number): Found
     }
     return best
   }
+  // Without an edge to follow, a simple curve between the two sides
+  if (u.hiWide || v.loWide) {
+    const at = crossing(u.hi, v.lo)
+    if (at) for (const [k, D] of SIMPLE.entries()) {
+      const i = Math.min(u.hi.length - 1, at[0] + D), j = Math.min(v.lo.length - 1, at[1] + D), a = u.hi[i]!, b = v.lo[j]!, d = inward(u.hi, i), e = inward(v.lo, j), den = d[0] * e[1] - d[1] * e[0]
+      if (Math.abs(den) < 0.05) continue
+      const s = ((b[0] - a[0]) * e[1] - (b[1] - a[1]) * e[0]) / den, r = ((b[0] - a[0]) * d[1] - (b[1] - a[1]) * d[0]) / den
+      if (s < 0.5 || r < 0.5 || s > 2 * D || r > 2 * D) continue
+      const c: P = [a[0] + d[0] * s, a[1] + d[1] * s], curve: Curve = [a, mix(a, c, 2 / 3), mix(b, c, 2 / 3), b]
+      if (k === SIMPLE.length - 1 || fits(curve, wide, turn, 'loose', [out(pu[i]!), out(pv[j]!)])) return { curve, i, j }
+    }
+  }
   const found = search('inside') ?? search('sides') ?? search('loose') ?? bent() ?? plainCorner(u, v, wide, cx, cz)
   if (found !== 'none') return found
   const at = crossing(u.hi, v.lo), blank = (p: number[], k: number) => p.slice(k + 1).filter((o) => o === Infinity).length > (p.length - k - 1) / 2
@@ -152,7 +216,11 @@ export function corner(u: Arm, v: Arm, free: Has, cx: number, cz: number): Found
   const i = Math.min(u.hi.length - 1, at[0] + 1 + PLAIN), j = Math.min(v.lo.length - 1, at[1] + 1 + PLAIN)
   return plainCorner({ ...u, hi: u.hi.slice(0, i + 1) }, { ...v, lo: v.lo.slice(0, j + 1) }, { has: () => true }, cx, cz)
 }
-export function corners(ix: Index, n: number): { curves: Corner[]; want: number; got: number } {
+const done = new Map<number, Corners>()
+/** All corners of a junction. `ix` needs all roads there. */
+export const corners = (ix: Index, n: number): Corners => { let c = done.get(n); if (!c) done.set(n, c = makeCorners(ix, n)); return c }
+interface Corners { curves: Corner[]; want: number; got: number }
+function makeCorners(ix: Index, n: number): Corners {
   const arms = armsOf(ix, n), x = g.nodeX[n]!, z = g.nodeZ[n]!, free: Has = free0.has(x, z) ? free0 : { has: (a, b) => free0.has(a, b) || kerb1.has(a, b) }, curves: Corner[] = []; let want = 0, got = 0
   /** Every third metre is enough, and always the last one */
   const upTo = (l: P[], k: number) => l.filter((_, i) => i === k || (i < k && i % 3 === 0))

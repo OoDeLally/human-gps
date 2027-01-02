@@ -109,7 +109,9 @@ export function shapeOutline(g: Graph, shape: RoadShape, roads: Edge[], cx: numb
       line(r[i]!, r[i + 1]!, r[j]!, r[j + 1]!, 0, 0)
     }
     box(ax, az, bx, bz, 0, (k, x, z) => { if (inRing(r, x, z)) inside[k] = 1 })
-    for (const k of touched) if (!built[k]) dist[k] = Math.max(dist[k]!, inside[k] ? own[k]! : -own[k]!)
+    // Under a bridge, only the part that sticks out is left. If that is the smaller part, it is no obstacle.
+    const all = touched.filter((k) => inside[k]), under = all.filter((k) => built[k]).length
+    if (under * 2 <= all.length) for (const k of touched) if (!built[k]) dist[k] = Math.max(dist[k]!, inside[k] ? own[k]! : -own[k]!)
     touched = []
   }
   return trace(dist, height, n, i0, j0)

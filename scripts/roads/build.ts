@@ -18,7 +18,7 @@ const PARTS = 8
 /** Islands this close to the line of a road are left out, or they would block it */
 const CLEAR = 1.3
 
-interface Result { sides: [number, number[]][]; corners: [number, number[]][]; want: number; got: number; starts?: number[] }
+interface Result { sides: [number, number[]][]; corners: [number, number[]][]; want: number; got: number; gaps: number[][]; starts?: number[] }
 interface Job { part: number; parts: number; places: number[][] }
 const FILE = new URL('../../public/cities/prague/roads.bin', import.meta.url)
 const run = (job: Job) => new Promise<Result>((done, fail) => {
@@ -44,7 +44,15 @@ if (isMainThread && places.length) {
 } else if (isMainThread) {
   const t0 = Date.now()
   const parts = await Promise.all(Array.from({ length: PARTS }, (_, part) => run({ part, parts: PARTS, places: [] })))
-  const { g, islands } = await import('./data.ts')
+  const { g, islands: drawn } = await import('./data.ts')
+  // Several junctions find the same gap, and a gap can be an island that is drawn too.
+  const spot = (r: ArrayLike<number>) => { let x = 0, z = 0; for (let i = 0; i < r.length; i += 2) { x += r[i]!; z += r[i + 1]! } return [(x * 2) / r.length, (z * 2) / r.length] as const }
+  const islands: ArrayLike<number>[] = [], spots = new Map<string, (readonly [number, number])[]>()
+  for (const r of [...drawn, ...parts.flatMap((p) => p.gaps)]) {
+    const [x, z] = spot(r), i = Math.floor(x / 10), j = Math.floor(z / 10)
+    if (islands.length >= drawn.length && [-1, 0, 1].some((a) => [-1, 0, 1].some((b) => spots.get(`${i + a},${j + b}`)?.some((p) => Math.hypot(p[0] - x, p[1] - z) < 1.5)))) continue
+    islands.push(r); const k = `${i},${j}`, l = spots.get(k); if (l) l.push([x, z]); else spots.set(k, [[x, z]])
+  }
   const byId = (a: [number, unknown], b: [number, unknown]) => a[0] - b[0]
   const sides = parts.flatMap((p) => p.sides).sort(byId), corners = parts.flatMap((p) => p.corners).sort(byId)
   if (sides.length !== g.edges.length) throw new Error(`${g.edges.length - sides.length} roads have no shape`)
@@ -61,7 +69,7 @@ if (isMainThread && places.length) {
   const bytes = packShape({
     sides: Int16Array.from(sides.flatMap(([, v]) => v)),
     corners: Int32Array.from(corners.flatMap(([, v]) => v)),
-    islands: Int32Array.from(keep.flatMap((r) => [r.length / 2, ...Array.from(r, (v) => Math.round(v * 100))])),
+    islands: Int32Array.from(keep.flatMap((r) => [soft(r).length / 2, ...soft(r).map((v) => Math.round(v * 100))])),
   })
   writeFileSync(FILE, bytes)
   const want = parts.reduce((s, p) => s + p.want, 0), got = parts.reduce((s, p) => s + p.got, 0)
@@ -69,11 +77,11 @@ if (isMainThread && places.length) {
 } else {
   // Each part would say the same about the survey.
   console.log = () => {}
-  const { g, streets } = await import('./data.ts'), { stripe } = await import('./stripe.ts'), { corners, indexOf } = await import('./corner.ts')
+  const { g, streets } = await import('./data.ts'), { stripe } = await import('./stripe.ts'), { beyondIds, corners, indexOf, tips } = await import('./corner.ts'), { gapsAround } = await import('./gaps.ts')
   const t0 = Date.now(), { part, parts, places } = workerData as Job, S = streets(), street = new Map<number, number>(), made = new Map<number, ReturnType<typeof stripe>>()
   S.forEach((s, i) => s.forEach((l) => street.set(l.e.id, i)))
   const get = (i: number) => { let t = made.get(i); if (!t) made.set(i, t = stripe(S[i]!)); return t }
-  const out: Result = { sides: [], corners: [], want: 0, got: 0 }, cm = (v: number) => Math.round(v * 100)
+  const out: Result = { sides: [], corners: [], want: 0, got: 0, gaps: [] }, cm = (v: number) => Math.round(v * 100)
   const here = (x: number, z: number) => !places.length || places.some(([a, b, r]) => Math.hypot(x - a!, z - b!) < r!)
   const wanted = (e: Edge) => !places.length || places.some(([a, b, r]) => g.project(e, a!, b!).d < r!)
   S.forEach((s, i) => {
@@ -97,13 +105,32 @@ if (isMainThread && places.length) {
   const from = Math.floor((nodes.length * part) / parts), to = Math.floor((nodes.length * (part + 1)) / parts)
   const t1 = Date.now()
   for (const n of nodes.slice(from, to)) {
-    const c = corners(indexOf([...new Set(g.byNode[n]!.map((id) => street.get(id)!))].map(get)), n)
+    const ix = indexOf([...new Set(g.byNode[n]!.map((id) => street.get(id)!))].map(get)), c = corners(ix, n)
     out.want += c.want; out.got += c.got
-    out.corners.push([n, c.curves.flatMap((v) => [n, v.from.length, v.to.length, ...[...v.curve, ...v.from, ...v.to].flatMap(([x, z]) => [cm(x - g.nodeX[n]!), cm(z - g.nodeZ[n]!)])])])
+    const far = [...new Set([...g.byNode[n]!, ...beyondIds(n)])], all = tips(indexOf([...new Set(far.map((id) => street.get(id)!))].map(get)), n)
+    out.corners.push([n, [...c.curves, ...all].flatMap((v) => [n, v.from.length, v.to.length, ...[...v.curve, ...v.from, ...v.to].flatMap(([x, z]) => [cm(x - g.nodeX[n]!), cm(z - g.nodeZ[n]!)])])])
   }
+  if (!places.length) out.gaps = gapsAround(nodes.slice(from, to))
   if (places.length) { out.starts = [0]; for (const e of g.edges) out.starts.push(out.starts.at(-1)! + shapeSamples(e.len) * 4) }
   if (process.env.TIMES) console.error(part, 'roads', t1 - t0, 'corners', Date.now() - t1, 'ms,', made.size, 'streets')
   parentPort!.postMessage(out)
+}
+
+/** An island without sharp corners: each one is cut off twice, at most half a metre from its tip */
+function soft(r: ArrayLike<number>): number[] {
+  let p = Array.from(r)
+  for (let pass = 0; pass < 2; pass++) {
+    const out: number[] = [], n = p.length
+    for (let i = 0; i < n; i += 2) {
+      const x = p[i]!, z = p[i + 1]!, toward = (k: number, most: number) => { const a = p[(k + n) % n]! - x, b = p[(k + 1 + n) % n]! - z, l = Math.hypot(a, b) || 1, t = Math.min(most, l / 3) / l; return [x + a * t, z + b * t] }
+      const ax = x - p[(i - 2 + n) % n]!, az = z - p[(i - 1 + n) % n]!, bx = p[(i + 2) % n]! - x, bz = p[(i + 3) % n]! - z
+      // Round enough already
+      if (ax * bx + az * bz > 0.9 * Math.hypot(ax, az) * Math.hypot(bx, bz)) out.push(x, z)
+      else out.push(...toward(i - 2, 0.5), ...toward(i + 2, 0.5))
+    }
+    p = out
+  }
+  return p
 }
 
 /** Whether a spot is on an island, or close to it */
